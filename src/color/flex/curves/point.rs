@@ -21,6 +21,9 @@
 //!         lut[k] = lerp(prev_y, y_t, (k - prev_x) / (x_t - prev_x))
 //! ```
 //!
+//! For neutral endpoints with DY=1, two points preserve all 14 bits.
+//! Three points use integer-weight rasterization, including the upper tail.
+//!
 //! ## MVP 简化
 //!
 //! - 2 点（identity 常见情形）→ 纯线性填充，跳过 spline
@@ -142,6 +145,33 @@ impl Curve for PointCurve {
     }
 }
 
+/// An ordinary three-point curve with neutral endpoints and unit DY.
+/// The T76 probe and three additional scans cover several red-channel pivots.
+/// Integer weights give exact truncation for each control point independently.
+fn raster_quadratic(mid: CurvePoint, lut: &mut [u16; 16384]) {
+    const N: u64 = MAX_14BIT as u64;
+    const DEN: u64 = N * N;
+    let mut prev = (0, 0);
+    for s in 1..N {
+        let wi = 2 * s * (N - s);
+        let end = (s * s * (255 * 64) / DEN) as i32;
+        let coord = |v: u32| end + (wi * u64::from(v) / DEN) as i32;
+        let next = (coord(mid.x_14bit()), coord(mid.y_14bit()));
+        fill_span(lut, prev, next);
+        prev = next;
+    }
+    fill_span(lut, prev, (N as i32, N as i32));
+}
+
+fn fill_span(lut: &mut [u16; 16384], (x0, y0): (i32, i32), (x1, y1): (i32, i32)) {
+    if x1 <= x0 {
+        return;
+    }
+    for x in x0..=x1 {
+        lut[x as usize] = (y0 + (x - x0) * (y1 - y0) / (x1 - x0)) as u16;
+    }
+}
+
 /// 从控制点构建 14-bit LUT
 fn build_lut(points: &[CurvePoint], lut: &mut [u16; 16384]) {
     if points.is_empty() {
@@ -159,6 +189,23 @@ fn build_lut(points: &[CurvePoint], lut: &mut [u16; 16384]) {
             *v = y.min(MAX_14BIT);
         }
         return;
+    }
+
+    if points.first() == Some(&CurvePoint::new(0, 0, 1))
+        && points.last() == Some(&CurvePoint::new(255, 255, 1))
+    {
+        if points.len() == 2 {
+            for (i, y) in lut.iter_mut().enumerate() {
+                *y = i as u16;
+            }
+            return;
+        }
+        if let [_, mid, _] = points {
+            if mid.dy == 1 && (1..255).contains(&mid.x) {
+                raster_quadratic(*mid, lut);
+                return;
+            }
+        }
     }
 
     if points.len() == 2 {
@@ -266,7 +313,12 @@ fn build_lut_multipoint(points: &[CurvePoint], lut: &mut [u16; 16384]) {
     }
 
     // (last_x, 16384) 后填 last_y
-    let last_y = samples.last().unwrap().1.clamp(0.0, MAX_14BIT as f64).round() as u16;
+    let last_y = samples
+        .last()
+        .unwrap()
+        .1
+        .clamp(0.0, MAX_14BIT as f64)
+        .round() as u16;
     let last_x_idx = (samples.last().unwrap().0 as i64).max(0).min(16384) as usize;
     for v in lut.iter_mut().skip(last_x_idx + 1) {
         *v = last_y;
@@ -281,18 +333,9 @@ mod tests {
     fn identity_curve_lut_is_linear() {
         let pc = PointCurve::identity();
         assert!(pc.is_identity());
-        // LUT 应接近 identity（x/y=0..255, 14-bit 映射 x*64..y*64）
-        // 所以 lut[i] ≈ i for i in 0..16320
-        assert_eq!(pc.compute_single(0), 0);
-        // lut[16320] ≈ 16320（xml y=255 → 14bit 16320）
-        let at_end = pc.compute_single(16320);
-        assert!(
-            (at_end as i32 - 16320).abs() <= 1,
-            "at 16320 got {}",
-            at_end
-        );
-        // [16320, 16383] 应 flat at 16320（超出最后控制点）
-        assert_eq!(pc.compute_single(16383), 16320);
+        for x in 0..=MAX_14BIT {
+            assert_eq!(pc.compute_single(x), x);
+        }
     }
 
     #[test]
@@ -326,10 +369,8 @@ mod tests {
     #[test]
     fn two_point_non_identity() {
         // (0, 0) → (128, 200)
-        let pc = PointCurve::from_points(vec![
-            CurvePoint::new(0, 0, 1),
-            CurvePoint::new(128, 200, 1),
-        ]);
+        let pc =
+            PointCurve::from_points(vec![CurvePoint::new(0, 0, 1), CurvePoint::new(128, 200, 1)]);
         // x0=0, y0=0, x1=128*64=8192, y1=200*64=12800
         assert_eq!(pc.compute_single(0), 0);
         assert_eq!(pc.compute_single(8192), 12800);
@@ -382,5 +423,13 @@ mod tests {
         let p = CurvePoint::new(100, 200, 1);
         assert_eq!(p.x_14bit(), 6400);
         assert_eq!(p.y_14bit(), 12800);
+    }
+
+    #[test]
+    fn raised_quadratic_preserves_its_high_end() {
+        let pc = PointCurve::from_xml_points(&[(0, 0, 1), (128, 160, 1), (255, 255, 1)]);
+        assert_eq!(pc.compute_single(0), 1);
+        assert_eq!(pc.compute_single(8815), 9833);
+        assert_eq!(pc.compute_single(16383), 16383);
     }
 }

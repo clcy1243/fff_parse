@@ -2,20 +2,20 @@
 //!
 //! 所有曲线在 **14-bit 域**（0..16383）工作。对应 C++ `CCurve` 基类的 vtable slot 12。
 
+pub mod aggregate;
 pub mod contrast;
 pub mod gamma;
-pub mod negative;
-pub mod aggregate;
 pub mod high_shadow;
+pub mod negative;
 pub mod point;
 pub mod single_point;
 
+pub use aggregate::AggregateCurve;
 pub use contrast::ContrastCurve;
 pub use gamma::{GammaCurve, GammaNegCurve};
+pub use high_shadow::{HighShadowCurve, HighlightMode, ShadowMode};
 pub use negative::NegativeCurve;
-pub use aggregate::AggregateCurve;
-pub use high_shadow::{HighShadowCurve, ShadowMode, HighlightMode};
-pub use point::{PointCurve, CurvePoint};
+pub use point::{CurvePoint, PointCurve};
 pub use single_point::SinglePointCurve;
 
 /// 14-bit curve 的基础接口
@@ -50,7 +50,7 @@ pub trait Curve {
 /// （上一次 mode 0 的输出，或最初的 input），不是"原始 input"。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompositionMode {
-    /// mode 0: 顺序链。`child(last_m0) → running; last_m0 = running`
+    /// mode 0: 顺序链。`child(running) → running; last_m0 = running`
     Sequential,
     /// mode 1: 加性 delta（从 last_m0）。`running += (short)child(last_m0)`
     AddDelta,

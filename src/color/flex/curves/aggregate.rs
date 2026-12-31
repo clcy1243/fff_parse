@@ -5,8 +5,8 @@
 //!
 //! ## 三种 mode
 //!
-//! - **mode 0 (Sequential)**：`y = child(last_m0); running = y; last_m0 = y`
-//!   顺序链式调用，child 输入 = 上一次的输出（或最初 input）。
+//! - **mode 0 (Sequential)**：`y = child(running); running = y; last_m0 = y`
+//!   Sequential consumes the running sum, then updates the shared reference.
 //!
 //! - **mode 1 (AddDelta)**：`y = child(last_m0); running = (ushort)(running + (short)y)`
 //!   child 输入用 last_m0（不更新），输出被**加到** running（wrapping ushort）。
@@ -19,7 +19,7 @@
 //! `last_m0` 只在 mode 0 时更新。mode 1/2 给 child 传的是"最后一次 mode 0 的输出"，
 //! 不是"原始入口 input"。这是 FlexColor 为"让 user 曲线 A/B 作用在正像域"的机制。
 
-use super::{Curve, CompositionMode, MAX_14BIT};
+use super::{CompositionMode, Curve, MAX_14BIT};
 
 /// 聚合曲线：按 mode 串联多条子曲线
 pub struct AggregateCurve {
@@ -81,7 +81,11 @@ impl Curve for AggregateCurve {
         let mut last_m0: u16 = input;
 
         for (child, mode) in &self.children {
-            let y = child.compute_single(last_m0);
+            let arg = match mode {
+                CompositionMode::Sequential => running,
+                CompositionMode::AddDelta | CompositionMode::SubClamp => last_m0,
+            };
+            let y = child.compute_single(arg);
             match mode {
                 CompositionMode::Sequential => {
                     running = y;
@@ -112,8 +116,8 @@ impl Curve for AggregateCurve {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::gamma::GammaCurve;
+    use super::*;
 
     /// 辅助：一个固定值曲线
     struct ConstCurve(u16);
@@ -149,8 +153,7 @@ mod tests {
 
     #[test]
     fn single_sequential_child() {
-        let agg = AggregateCurve::new()
-            .add_seq(Box::new(IdentityCurve));
+        let agg = AggregateCurve::new().add_seq(Box::new(IdentityCurve));
         assert_eq!(agg.compute_single(5000), 5000);
     }
 
@@ -240,11 +243,7 @@ mod tests {
         );
 
         let _ = agg.compute_single(7777);
-        assert_eq!(
-            received.get(),
-            7777,
-            "无 mode 0 时 mode 1 应收到原始 input"
-        );
+        assert_eq!(received.get(), 7777, "无 mode 0 时 mode 1 应收到原始 input");
     }
 
     #[test]
@@ -305,5 +304,24 @@ mod tests {
             .add_seq(Box::new(inner))
             .add_seq(Box::new(AddDeltaCurve(50)));
         assert_eq!(outer.compute_single(1000), 1100);
+    }
+
+    #[test]
+    fn sequential_uses_the_combined_value() {
+        let agg = AggregateCurve::new()
+            .add(Box::new(AddDeltaCurve(137)), CompositionMode::AddDelta)
+            .add(Box::new(IdentityCurve), CompositionMode::SubClamp)
+            .add_seq(Box::new(IdentityCurve));
+        assert_eq!(agg.compute_single(4500), 4637);
+    }
+
+    #[test]
+    fn sub_clamp_does_not_replace_the_reference() {
+        let agg = AggregateCurve::new()
+            .add(Box::new(ConstCurve(250)), CompositionMode::AddDelta)
+            .add(Box::new(ConstCurve(50)), CompositionMode::SubClamp)
+            .add(Box::new(IdentityCurve), CompositionMode::AddDelta)
+            .add_seq(Box::new(IdentityCurve));
+        assert_eq!(agg.compute_single(1000), 2200);
     }
 }

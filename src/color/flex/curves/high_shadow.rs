@@ -116,10 +116,7 @@ impl HighShadowCurve {
             let hi = highlight_boundary as f32;
             let so = shadow_out as f32;
             let ho = highlight_out as f32;
-            (
-                MAX_14BIT as f32 / (hi - sh),
-                (ho - so) / MAX_14BIT as f32,
-            )
+            (MAX_14BIT as f32 / (hi - sh), (ho - so) / MAX_14BIT as f32)
         } else {
             (1.0, 1.0) // identity fallback
         };
@@ -182,7 +179,8 @@ impl Curve for HighShadowCurve {
             }
         } else if v < hi_bnd {
             // 中间区：走 sub_curve + 缩放
-            let remapped = ((v - sh_bnd) as f32 * self.mid_scale).round() as i32;
+            // Multiply with the stored scale, truncating only at the index boundary.
+            let remapped = (f64::from(v - sh_bnd) * f64::from(self.mid_scale)) as i32;
             let remapped = remapped.clamp(0, MAX_14BIT as i32) as u16;
             let sub_val = self.sub_curve.compute_single(remapped);
             let out = (self.shadow_out as f32) + (sub_val as f32) * self.mid_add_scale;
@@ -234,6 +232,23 @@ mod tests {
             let diff = (out as i32 - i as i32).abs();
             assert!(diff <= 1, "v={} out={} (diff {})", i, out, diff);
         }
+    }
+
+    #[test]
+    fn mid_zone_truncates_after_multiplying_the_stored_scale() {
+        let curve = HighShadowCurve::new(
+            960,
+            14400,
+            0,
+            MAX_14BIT,
+            ShadowMode::Linear,
+            HighlightMode::Linear,
+            Box::new(IdentityCurve),
+        );
+        // Rounding to an integer too early gives 8816.
+        assert_eq!(curve.compute_single(8192), 8815);
+        // An f32 multiplication rounds 5460.999755859375 up to 5461.
+        assert_eq!(curve.compute_single(5440), 5460);
     }
 
     #[test]
