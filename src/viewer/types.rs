@@ -555,49 +555,62 @@ pub struct FffViewerApp {
 
 // ─── 字体加载 ───────────────────────────────────────────────────────────────
 
-/// 加载 CJK 字体，确保中日韩文字正常显示。
-///
-/// 字体随二进制内嵌发布（Noto Sans SC，OFL 许可，见 assets/fonts/OFL.txt），
-/// **不依赖系统字体**——这样各平台字形与垂直度量完全一致，避免之前在 Windows 上
-/// 因系统字体（msyh/simsun）与 macOS（Hiragino）度量不同、却套用同一 y_offset
-/// 而导致的按钮/文本基线错位。y_offset_factor 针对所选内嵌字体一次调好即全平台生效。
+/// egui 使用首选拉丁字体的行高，缺字时再从内嵌的 Noto Sans SC 取字形。
+/// 保持控件尺寸与英文排版不变，仅校正回退字形的绘制位置。
 pub(super) fn setup_cjk_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-
-    // 内嵌 CJK 字体（编译期打入二进制，运行期零外部依赖）
-    static CJK_FONT: &[u8] = include_bytes!("../../assets/fonts/NotoSansSC-Regular.otf");
-    let fd = egui::FontData::from_static(CJK_FONT).tweak(egui::FontTweak {
-        scale: 1.0,
-        y_offset_factor: 0.18,
-        y_offset: 0.0,
-        baseline_offset_factor: 0.0,
-    });
-    fonts.font_data.insert("cjk".to_owned(), fd.into());
-
-    // Adjust emoji fonts' y_offset to align with shifted CJK text.
-    if let Some(emoji_data) = fonts.font_data.get_mut("NotoEmoji-Regular") {
-        let fd = std::sync::Arc::make_mut(emoji_data);
-        fd.tweak.y_offset_factor = -0.15;
-    }
-    if let Some(emoji_data) = fonts.font_data.get_mut("emoji-icon-font") {
-        let fd = std::sync::Arc::make_mut(emoji_data);
-        fd.tweak.y_offset_factor = -0.15;
-    }
-
-    // Insert CJK as SECOND font (after Ubuntu-Light, before emoji fonts):
-    // 保持 Ubuntu-Light 为主字体以获得正确的按钮/行度量，CJK 字符回退到内嵌字体，
-    // emoji 仍走内置 NotoEmoji/emoji-icon-font。
-    if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-        let pos = 1.min(family.len());
-        family.insert(pos, "cjk".to_owned());
-    }
-    if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-        let pos = 1.min(family.len());
-        family.insert(pos, "cjk".to_owned());
-    }
-
-    ctx.set_fonts(fonts);
+    ctx.set_fonts(viewer_fonts());
     log::info!("Loaded embedded CJK font (Noto Sans SC)");
 }
 
-// ─── App impl ───────────────────────────────────────────────────────────────
+fn viewer_fonts() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    // Noto Sans SC，OFL 许可见 assets/fonts/OFL.txt。
+    static CJK_FONT: &[u8] = include_bytes!("../../assets/fonts/NotoSansSC-Regular.otf");
+    let fd = egui::FontData::from_static(CJK_FONT).tweak(egui::FontTweak {
+        // egui 已对齐行框。Noto 的字形中心仍偏下约 4% 的字体高度。
+        y_offset_factor: -0.04,
+        ..Default::default()
+    });
+    fonts.font_data.insert("cjk".to_owned(), fd.into());
+
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        if let Some(names) = fonts.families.get_mut(&family) {
+            names.insert(1.min(names.len()), "cjk".to_owned());
+        }
+    }
+    fonts
+}
+
+#[test]
+fn cjk_labels_center_in_the_same_row_as_latin() {
+    use egui::{text::Fonts, Color32, FontId};
+
+    for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+        let fonts = Fonts::new(scale, 2048, viewer_fonts());
+        for size in [11., 12., 13., 14., 16., 18.] {
+            for id in [FontId::proportional(size), FontId::monospace(size)] {
+                // 逻辑行框不会反映 FontTweak 的偏移，需检查实际绘制的字形边界。
+                let offset_px = |text: &str| {
+                    let g = fonts.layout_no_wrap(text.into(), id.clone(), Color32::WHITE);
+                    (g.mesh_bounds.center().y - g.rect.center().y) * scale
+                };
+                for text in [
+                    "打开图像",
+                    "编辑",
+                    "曲线",
+                    "胶片带",
+                    "阴影深度",
+                    "导出 TIFF",
+                ] {
+                    let dy = offset_px(text);
+                    // 按物理像素取整，另留少量浮点误差。
+                    assert!(dy.abs() <= 1.05, "{text} {id:?} @{scale}x: {dy}px");
+                }
+                if id == FontId::proportional(14.) {
+                    let gap = offset_px("导出") - offset_px("TIFF");
+                    assert!(gap.abs() <= 1.05, "导出 / TIFF @{scale}x: {gap}px");
+                }
+            }
+        }
+    }
+}
