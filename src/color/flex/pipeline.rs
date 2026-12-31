@@ -73,9 +73,47 @@ fn quadratic(v: u16, control: (f64, f64)) -> u16 {
     stored(y).clamp(0.0, MAX) as u16
 }
 // Fixed exponent for FilmCurve 4. EnhancedShadow changes the input scale.
-fn inversion(i: usize, enhanced: bool) -> u16 {
+pub fn scanner_input(code: u16, negative: bool, enhanced: bool) -> u16 {
+    let i = code.min(16383);
+    if !negative {
+        return i;
+    }
     let x = i as f64 / if enhanced { 17_700.0 } else { MAX };
     ((1.0 - x * x).powf(5.0) * MAX) as u16
+}
+
+/// Input abscissa at the selected gradation stage of a scanner display.
+/// The RGB curve receives gamma-adjusted values. The six individual curves
+/// receive the output of the RGB curve and any C-41 channel compensation.
+pub fn gradation_input(ic: &ImageCorrection, sample: [u16; 3], channel: usize) -> u16 {
+    let gamma = GammaCurve::new(ic.gamma as f32);
+    let master = gradation_point_curve(ic, 0, ic.apply_curves);
+    let input = |c: usize| {
+        let (lo, hi) = if ic.apply_histogram {
+            (
+                ic.shadow[c + 1].clamp(0, 16383) & !63,
+                ic.highlight[c + 1].clamp(0, 16383) & !63,
+            )
+        } else {
+            (0, 16383)
+        };
+        let factor = stored(MAX / (hi - lo).max(1) as f64);
+        gamma.uncapped(((i64::from(sample[c]) - lo).max(0) as f64 * factor).min(MAX) as u16)
+    };
+    if channel == 0 {
+        return super::native::mono(&[input(0), input(1), input(2)]);
+    }
+    let c = (channel - 1) % 3;
+    negative_channel(master.compute_single(input(c)), c, ic.film_type)
+}
+
+fn negative_channel(mut v: u16, c: usize, film_type: i64) -> u16 {
+    if film_type == 1 {
+        let pivot = [(107.5, 145.1), (139.9, 124.5), (146.7, 90.4)][c];
+        v = quadratic(v, (158.7, 100.6));
+        v = quadratic(v, pivot);
+    }
+    v
 }
 
 /// Per-batch curve memory. The original two-point editor writes only
@@ -151,7 +189,6 @@ impl Pipeline {
                 (0, 16383)
             };
             let factor = stored(MAX / (hi - lo).max(1) as f64);
-            let pivot = [(107.5, 145.1), (139.9, 124.5), (146.7, 90.4)][c];
             let dot = |i: usize, d: i64| {
                 if ic.apply_histogram {
                     ic.dot_color.get(i).copied().unwrap_or(d).clamp(0, 255) * 16383 / 255
@@ -164,11 +201,7 @@ impl Pipeline {
             let scale = stored((white - black) as f64 / MAX);
             let mut table = Box::new([0u16; 16384]);
             for (i, dest) in table.iter_mut().enumerate() {
-                let val = if ic.film_type != 0 {
-                    i64::from(inversion(i, ic.enhanced_shadow))
-                } else {
-                    i as i64
-                };
+                let val = i64::from(scanner_input(i as u16, ic.film_type != 0, ic.enhanced_shadow));
                 if val < lo {
                     *dest = match ic.end_points.first() {
                         Some(0) => black,
@@ -188,10 +221,7 @@ impl Pipeline {
                 }
                 let mut v = ((val - lo) as f64 * factor) as u16;
                 v = pts[0].compute_single(gamma.uncapped(v));
-                if ic.film_type == 1 {
-                    v = quadratic(v, (158.7, 100.6));
-                    v = quadratic(v, pivot);
-                }
+                v = negative_channel(v, c, ic.film_type);
                 v = (i32::from(v) + i32::from(pts[ch].compute_single(v))
                     - i32::from(pts[ch + 3].compute_single(v)))
                 .clamp(0, 16383) as u16;

@@ -12,7 +12,7 @@ use eframe::egui;
 use std::path::PathBuf;
 
 use fff_viewer::color::{self, TargetColorSpace};
-use fff_viewer::config::{self, AppConfig};
+use fff_viewer::config::AppConfig;
 use fff_viewer::flexcolor::{EditHistory, ImageCorrection};
 use fff_viewer::i18n::{self, Language, Strings};
 use fff_viewer::sidecar;
@@ -25,6 +25,7 @@ impl FffViewerApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_file: Option<PathBuf>, app_config: AppConfig) -> Self {
         log::info!("Initializing FffViewerApp");
         setup_cjk_fonts(&cc.egui_ctx);
+        super::studio::theme(&cc.egui_ctx);
 
         let language = Language::from_config(&app_config.language);
 
@@ -70,14 +71,13 @@ impl FffViewerApp {
             detail: None,
             detail_rx,
             detail_tx,
-            info_panel: InfoPanel::Metadata,
+            studio: Default::default(),
+            info_panel: InfoPanel::ColorAdjust,
             manual_adjust: color::ManualAdjust::default(),
             histogram_raw: None,
-            histogram_raw_16: None,
+            histogram_bins: None,
             histogram_processed: None,
             histogram_needs_update: false,
-            levels_processed: HistogramLevels::default(),
-            levels_raw: HistogramLevels::default(),
             tag_filter: String::new(),
             expanded_setting: None,
             file_filter: String::new(),
@@ -95,8 +95,6 @@ impl FffViewerApp {
             follow_flex_output: cfg!(windows),
             active_icc_data: None,
             baseline_adjust: color::ManualAdjust::default(),
-            baseline_levels_processed: HistogramLevels::default(),
-            baseline_levels_raw: HistogramLevels::default(),
             baseline_curve_points: Self::default_curve_points(),
             extracted_film_lut: None,
             split_state: SplitState::default(),
@@ -115,12 +113,7 @@ impl FffViewerApp {
         };
 
         if let Some(path) = initial_file {
-            if let Some(parent) = path.parent() {
-                app.set_directory(parent.to_path_buf());
-                if let Some(idx) = app.fff_files.iter().position(|p| p == &path) {
-                    app.selected_index = Some(idx);
-                }
-            }
+            app.open_image(path, &cc.egui_ctx);
         } else if let Some(home) = dirs_home() {
             app.set_directory(home);
         }
@@ -141,6 +134,15 @@ impl FffViewerApp {
     /// 切换当前目录：展开祖先节点、扫描文件、启动缩略图加载线程
     pub(super) fn set_directory(&mut self, dir: PathBuf) {
         log::info!("set_directory: {}", dir.display());
+        self.flush_edits();
+        // Disconnect workers for the previous directory. Stale responses must never
+        // replace the active document or decrement a new folder's pending count.
+        (self.thumb_tx, self.thumb_rx) = mpsc::channel();
+        (self.detail_tx, self.detail_rx) = mpsc::channel();
+        self.studio.edit.clear();
+        self.error_msg = None;
+        self.file_filter.clear();
+        self.view_mode = ViewMode::Grid;
         self.current_dir = Some(dir.clone());
 
         // Find the most specific tree root that contains `dir` (longest prefix).
@@ -227,6 +229,18 @@ impl FffViewerApp {
             }
         }
 
+        self.flush_edits();
+        (self.detail_tx, self.detail_rx) = mpsc::channel();
+        self.studio.edit.clear();
+        self.studio.scroll_to_selection = true;
+        self.curve_dragging = None;
+        self.baseline_adjust = Default::default();
+        self.histogram_raw = None;
+        self.histogram_bins = None;
+        self.histogram_processed = None;
+        self.split_state.regions.clear();
+        self.split_state.selected = None;
+        self.split_state.dragging = None;
         // 切换到新文件时才重置色彩状态
         self.use_embedded_correction = false;
         self.follow_flex_output = cfg!(windows);
@@ -419,6 +433,7 @@ impl FffViewerApp {
                         self.apply_color_profile(ctx);
                     } else {
                         self.histogram_needs_update = true;
+                        self.rebuild_texture_from_base(ctx);
                     }
                     self.loading_status = LoadingStatus::Idle;
                 }
@@ -443,6 +458,19 @@ impl FffViewerApp {
         }
     }
 
+    pub(super) fn open_image(&mut self, path: PathBuf, ctx: &egui::Context) {
+        let path = std::path::absolute(&path).unwrap_or(path);
+        if path.is_dir() {
+            self.set_directory(path);
+        } else if let Some(parent) = path.parent() {
+            self.set_directory(parent.to_path_buf());
+            if let Some(idx) = self.fff_files.iter().position(|p| p == &path) {
+                self.view_mode = ViewMode::Loupe;
+                self.select_file(idx, ctx);
+            }
+        }
+    }
+
     /// 打开目录选择对话框
     pub(super) fn open_directory_dialog(&mut self) {
         if let Some(dir) = rfd::FileDialog::new().pick_folder() {
@@ -454,6 +482,11 @@ impl FffViewerApp {
 // ─── eframe::App 实现 ───────────────────────────────────────────────────────
 
 impl eframe::App for FffViewerApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.tab_shortcuts(ctx, input);
+    }
+
+
     /// 主界面更新：处理拖放、渲染工具栏、目录树、信息面板和中央视图
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Workaround for egui font atlas overflow: epaint's resize_to_min_height
@@ -472,297 +505,11 @@ impl eframe::App for FffViewerApp {
         // Handle drag-and-drop
         let dropped_path = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()));
         if let Some(path) = dropped_path {
-            log::info!("Drag-and-drop: {}", path.display());
-            if path.is_dir() {
-                self.set_directory(path);
-            } else if let Some(parent) = path.parent() {
-                self.set_directory(parent.to_path_buf());
-                if let Some(idx) = self.fff_files.iter().position(|p| p == &path) {
-                    self.select_file(idx, ctx);
-                }
-            }
+            self.open_image(path, ctx);
         }
-
-        let s = self.s();
-
-        // ── Top toolbar ─────────────────────────────────────────────────
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button(s.open_folder).clicked() {
-                    self.open_directory_dialog();
-                }
-
-                ui.separator();
-
-                ui.selectable_value(&mut self.view_mode, ViewMode::Grid, s.grid);
-                ui.selectable_value(&mut self.view_mode, ViewMode::Loupe, s.loupe);
-
-                // Zoom / thumbnail size (context-aware by view mode)
-                ui.separator();
-                match self.view_mode {
-                    ViewMode::Grid => {
-                        ui.label(s.thumb_size);
-                        ui.add(
-                            egui::Slider::new(&mut self.grid_thumb_size, 80.0..=320.0)
-                                .step_by(10.0)
-                                .suffix("px")
-                                .show_value(true),
-                        );
-                    }
-                    ViewMode::Loupe => {
-                        ui.label(s.zoom);
-                        ui.add(
-                            egui::Slider::new(&mut self.loupe_zoom, 0.1..=8.0)
-                                .logarithmic(true)
-                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                                .show_value(true),
-                        );
-                        if ui.button(s.fit).clicked() {
-                            self.loupe_zoom = 1.0;
-                            self.loupe_pan = (0.0, 0.0);
-                        }
-                        if ui.button(s.zoom_100).clicked() {
-                            // "100%" = actual pixels; computed in loupe render by dividing fit scale
-                            // Here we set a sentinel via very large value, let loupe clamp
-                            self.loupe_zoom = -1.0; // sentinel: actual-pixel
-                            self.loupe_pan = (0.0, 0.0);
-                        }
-                    }
-                }
-
-                ui.separator();
-
-                ui.toggle_value(&mut self.show_info_panel, s.info);
-
-                if self.show_info_panel {
-                    ui.separator();
-                    ui.selectable_value(&mut self.info_panel, InfoPanel::Metadata, s.metadata);
-                    ui.selectable_value(&mut self.info_panel, InfoPanel::EditHistory, s.history);
-                    ui.selectable_value(&mut self.info_panel, InfoPanel::AllTags, s.tags);
-                    ui.selectable_value(&mut self.info_panel, InfoPanel::ColorAdjust, s.color_adjust);
-                    ui.selectable_value(&mut self.info_panel, InfoPanel::ColorProfile, s.color_profile);
-                    ui.selectable_value(&mut self.info_panel, InfoPanel::Split, s.split_export);
-                    ui.separator();
-                    ui.selectable_value(&mut self.info_panel, InfoPanel::Settings, s.settings);
-                }
-
-                ui.separator();
-
-                // Export buttons
-                let has_selection = self.selected_index.is_some() && self.detail.is_some();
-                let has_files = !self.fff_files.is_empty();
-
-                if ui.add_enabled(has_selection, egui::Button::new(s.export_current)).clicked() {
-                    self.export_current_file();
-                }
-                if ui.add_enabled(has_files, egui::Button::new(s.export_all)).clicked() {
-                    self.export_all_files();
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Language selector
-                    let old_lang = self.language;
-                    egui::ComboBox::from_id_salt("lang_selector")
-                        .selected_text(format!("{} {}", s.language, self.language.label()))
-                        .width(100.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.language,
-                                Language::English,
-                                Language::English.label(),
-                            );
-                            ui.selectable_value(
-                                &mut self.language,
-                                Language::Chinese,
-                                Language::Chinese.label(),
-                            );
-                        });
-                    if self.language != old_lang {
-                        self.app_config.language = self.language.to_config().to_string();
-                        let _ = config::save(&self.app_config);
-                    }
-
-                    ui.separator();
-
-                    if let Some(dir) = &self.current_dir {
-                        let s2 = i18n::strings(self.language);
-                        let label = format!(
-                            "{} — {} {}",
-                            dir.display(),
-                            self.fff_files.len(),
-                            s2.files_count
-                        );
-                        ui.label(
-                            egui::RichText::new(label).small().color(ui.visuals().weak_text_color()),
-                        );
-                    }
-                });
-            });
-        });
-
-        // ── Progress bar (shown when loading) ───────────────────────────
-        {
-            let total = self.fff_files.len();
-            let loaded = self.thumbnails.len();
-            let thumbs_loading = self.thumb_pending > 0 && total > 0;
-
-            let show_bar = thumbs_loading
-                || matches!(self.loading_status,
-                    LoadingStatus::LoadingFile(_)
-                    | LoadingStatus::ApplyingColorProfile
-                );
-
-            if show_bar {
-                egui::TopBottomPanel::top("progress_bar").show(ctx, |ui| {
-                    match &self.loading_status {
-                        LoadingStatus::LoadingFile(name) => {
-                            ui.add(
-                                egui::ProgressBar::new(0.0)
-                                    .animate(true)
-                                    .text(format!("⏳ {} {}…", self.s().loading_file, name)),
-                            );
-                        }
-                        LoadingStatus::ApplyingColorProfile => {
-                            ui.add(
-                                egui::ProgressBar::new(0.0)
-                                    .animate(true)
-                                    .text("⏳ Applying color profile…"),
-                            );
-                        }
-                        _ if thumbs_loading => {
-                            let progress = loaded as f32 / total as f32;
-                            let s2 = i18n::strings(self.language);
-                            let text = format!(
-                                "📷 {} {}/{}",
-                                s2.loading_thumbnails, loaded, total
-                            );
-                            ui.add(egui::ProgressBar::new(progress).text(text));
-                        }
-                        _ => {}
-                    }
-                });
-            }
+        self.render_studio(ctx);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.flush_edits();
         }
-
-        // ── Left panel: favorites + directory tree ──────────────────────
-        let s = i18n::strings(self.language);
-        let favorites_heading = s.favorites.to_string();
-        let folders_label = s.folders.to_string();
-        egui::SidePanel::left("dir_tree_panel")
-            .default_width(220.0)
-            .min_width(160.0)
-            .show(ctx, |ui| {
-                // ── Favorites section ────────────────────────────────────
-                ui.heading(&favorites_heading);
-                ui.separator();
-                let fav_height = if self.favorites.is_empty() { 28.0 } else { (self.favorites.len() as f32 * 22.0).min(160.0) };
-                egui::ScrollArea::vertical()
-                    .id_salt("favs_scroll")
-                    .max_height(fav_height)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        self.render_favorites(ui);
-                    });
-                ui.add_space(4.0);
-                // ── Folders section ──────────────────────────────────────
-                ui.heading(&folders_label);
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .id_salt("tree_scroll")
-                    .auto_shrink([false; 2])
-                    .show(ui, |ui| {
-                        self.render_dir_tree(ui);
-                    });
-            });
-
-        // ── Right panel: info (optional) ────────────────────────────────
-        if self.show_info_panel {
-            egui::SidePanel::right("info_panel")
-                .default_width(340.0)
-                .min_width(260.0)
-                .max_width(360.0)
-                .show(ctx, |ui| match self.info_panel {
-                    InfoPanel::Metadata => self.render_metadata_panel(ui),
-                    InfoPanel::EditHistory => self.render_edit_history_panel(ui),
-                    InfoPanel::AllTags => self.render_all_tags_panel(ui),
-                    InfoPanel::ColorAdjust => self.render_color_adjust_panel(ui, ctx),
-                    InfoPanel::ColorProfile => self.render_color_profile_panel(ui, ctx),
-                    InfoPanel::Split => self.render_split_panel(ui, ctx),
-                    InfoPanel::Settings => self.render_settings_panel(ui),
-                });
-        }
-
-        // ── Bottom panel: export status ─────────────────────────────────
-        let export_status = self.export_state.status.clone();
-        match export_status {
-            ExportStatus::Exporting { current, total, ref current_name } => {
-                let s = i18n::strings(self.language);
-                let label_text = format!("{} {}/{} — {}", s.exporting, current, total, current_name);
-                let progress = current as f32 / total as f32;
-                egui::TopBottomPanel::bottom("export_status").show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(
-                            egui::RichText::new(label_text)
-                                .color(ui.visuals().hyperlink_color),
-                        );
-                    });
-                    ui.add(egui::ProgressBar::new(progress).show_percentage());
-                });
-                ctx.request_repaint();
-            }
-            ExportStatus::Done { count, ref dir } => {
-                let s = i18n::strings(self.language);
-                let label_text = format!("✅ {} {} → {}", s.export_done, count, dir.display());
-                egui::TopBottomPanel::bottom("export_status").show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(label_text)
-                                .color(if ui.visuals().dark_mode {
-                                    egui::Color32::from_rgb(100, 255, 100)
-                                } else {
-                                    egui::Color32::from_rgb(0, 140, 0)
-                                }),
-                        );
-                        if ui.small_button("✕").clicked() {
-                            self.export_state.status = ExportStatus::Idle;
-                        }
-                    });
-                });
-            }
-            ExportStatus::Error(ref msg) => {
-                let label_text = format!("❌ {}", msg);
-                egui::TopBottomPanel::bottom("export_status").show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(label_text)
-                                .color(if ui.visuals().dark_mode {
-                                    egui::Color32::from_rgb(255, 100, 100)
-                                } else {
-                                    egui::Color32::from_rgb(200, 0, 0)
-                                }),
-                        );
-                        if ui.small_button("✕").clicked() {
-                            self.export_state.status = ExportStatus::Idle;
-                        }
-                    });
-                });
-            }
-            ExportStatus::Idle => {}
-        }
-
-        // ── Central panel: grid or loupe ────────────────────────────────
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if self.fff_files.is_empty() {
-                self.render_empty_state(ui);
-            } else {
-                self.render_file_filter_bar(ui);
-                ui.separator();
-                match self.view_mode {
-                    ViewMode::Grid => self.render_grid_view(ui, ctx),
-                    ViewMode::Loupe => self.render_loupe_view(ui, ctx),
-                }
-            }
-        });
     }
 }

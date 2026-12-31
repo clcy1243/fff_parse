@@ -163,6 +163,7 @@ fn main() {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1400.0, 900.0])
+        .with_min_inner_size([900.0, 590.0])
         .with_drag_and_drop(true);
     if let Some(icon) = icon {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));

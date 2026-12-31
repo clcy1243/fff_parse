@@ -3,6 +3,14 @@
 /// 手动图像调整参数，在色彩管道之后应用。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ManualAdjust {
+    /// Native TIFF controls. A mode of -1 follows the preset and film type.
+    pub flex_mode: i64,
+    pub flex_threshold: i64,
+    pub flex_convert: bool,
+    pub flex_embed: bool,
+    pub black_end: i64,
+    pub white_end: i64,
+
     /// 胶片类型：0=正片, 1=彩色负片, 2=黑白负片
     pub film_type: i64,
     /// 胶片曲线类型（来自 correction.film_curve）
@@ -115,6 +123,12 @@ pub struct ManualAdjust {
 impl Default for ManualAdjust {
     fn default() -> Self {
         Self {
+            flex_mode: -1,
+            flex_threshold: 128,
+            flex_convert: false,
+            flex_embed: false,
+            black_end: 1,
+            white_end: 1,
             film_type: 0,
             film_curve: 0,
             film_gamma: 2.0,

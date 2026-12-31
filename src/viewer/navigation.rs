@@ -36,14 +36,14 @@ impl FffViewerApp {
             ui.horizontal(|ui| {
                 // Remove-from-favorites button
                 let star_resp = ui.add(
-                    egui::Label::new(egui::RichText::new("★").color(egui::Color32::from_rgb(255, 200, 0)))
+                    egui::Label::new(egui::RichText::new("★").color(super::studio::TEAL))
                         .sense(egui::Sense::click()),
                 );
                 if star_resp.on_hover_text(s.remove_favorite).clicked() {
                     remove_idx = Some(i);
                 }
 
-                let text = egui::RichText::new(format!("📁 {}", name)).color(if is_selected {
+                let text = egui::RichText::new(&name).color(if is_selected {
                     ui.visuals().hyperlink_color
                 } else {
                     ui.visuals().text_color()
@@ -110,7 +110,7 @@ impl FffViewerApp {
             .unwrap_or_else(|| path.to_string_lossy().to_string());
         let name = shorten_dir_name(&raw_name);
 
-        let indent = depth as f32 * 16.0;
+        let indent = depth as f32 * 12.0;
         let mut toggle_fav = false;
         let mut cycle_depth = false;
         ui.horizontal(|ui| {
@@ -134,7 +134,7 @@ impl FffViewerApp {
             // Star icon: filled gold if favorited, dim outline if not
             let star_char = if is_fav { "★" } else { "☆" };
             let star_color = if is_fav {
-                egui::Color32::from_rgb(255, 200, 0)
+                super::studio::TEAL
             } else {
                 ui.visuals().weak_text_color()
             };
@@ -177,7 +177,7 @@ impl FffViewerApp {
 
                 // Folder label — left-aligned in remaining space, truncates if needed
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let text = egui::RichText::new(format!("📁 {}", name)).color(if is_selected {
+                    let text = egui::RichText::new(&name).color(if is_selected {
                         ui.visuals().hyperlink_color
                     } else {
                         ui.visuals().text_color()

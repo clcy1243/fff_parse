@@ -15,42 +15,7 @@ use fff_viewer::flexcolor;
 use fff_viewer::i18n::{self, Language};
 use fff_viewer::sidecar::{self, SidecarAdjustOverrides, SidecarConfig, SidecarRegion as SidecarRegionData};
 
-// ─── 空状态 ─────────────────────────────────────────────────────────────────
-
-impl FffViewerApp {
-    /// 渲染无文件时的空状态页面：应用标题、打开文件夹按钮和拖放提示
-    pub(super) fn render_empty_state(&mut self, ui: &mut egui::Ui) {
-        let s = self.s();
-        ui.centered_and_justified(|ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(ui.available_height() / 3.0);
-                ui.heading(s.app_title);
-                ui.label(s.app_subtitle);
-                ui.add_space(20.0);
-                if self.current_dir.is_some() {
-                    ui.label(s.no_fff_files);
-                } else {
-                    ui.label(s.select_folder_hint);
-                }
-                ui.add_space(10.0);
-                if ui
-                    .button(egui::RichText::new(s.open_folder).size(16.0))
-                    .clicked()
-                {
-                    self.open_directory_dialog();
-                }
-                ui.add_space(10.0);
-                ui.label(
-                    egui::RichText::new(s.drag_drop_hint)
-                        .small()
-                        .color(ui.visuals().weak_text_color()),
-                );
-            });
-        });
-    }
-}
-
-// ─── 右侧信息面板 ──────────────────────────────────────────────────────────
+// ─── 校正参数 ─────────────────────────────────────────────────────────────────
 
 impl FffViewerApp {
     /// 从 correction 的 shadow/highlight/gray 加载色阶手柄值。
@@ -62,11 +27,11 @@ impl FffViewerApp {
     ) {
         // 先加载 per-channel (R=1, G=2, B=3) shadow/highlight
         for i in 0..4 {
-            adj.levels_black[i] = (corr.shadow[i] as f32 * 4.0 / 65535.0 * 255.0).clamp(0.0, 255.0);
-            adj.levels_white[i] = (corr.highlight[i] as f32 * 4.0 / 65535.0 * 255.0).clamp(0.0, 255.0);
+            adj.levels_black[i] = (corr.shadow[i] as f32 / 16383.0 * 255.0).clamp(0.0, 255.0);
+            adj.levels_white[i] = (corr.highlight[i] as f32 / 16383.0 * 255.0).clamp(0.0, 255.0);
         }
-        // Master gamma 来自 Gamma 字段：FlexColor Gamma 2.0 → 显示 1.0（中性）
-        adj.levels_gamma[0] = ((corr.gamma as f32) - 1.0).clamp(0.01, 3.00);
+        // Preserve the legacy sidecar offset. The scanner UI adds 1 to display the actual Gamma.
+        adj.levels_gamma[0] = ((corr.gamma as f32) - 1.0).clamp(-0.99, 9.00);
         for i in 1..4 {
             adj.levels_gamma[i] = (corr.gray[i] as f32 / 128.).clamp(0.01, 3.);
         }
@@ -88,7 +53,7 @@ impl FffViewerApp {
         }
     }
 
-    fn selected_correction(&self) -> Option<flexcolor::ImageCorrection> {
+    pub(super) fn selected_correction(&self) -> Option<flexcolor::ImageCorrection> {
         if self.use_embedded_correction {
             let emb_idx = self.embedded_correction_index;
             self.detail.as_ref().and_then(|d| {
@@ -130,6 +95,16 @@ impl FffViewerApp {
             } else if corr.film_type == 2 {
                 corr.mode = 1;
             }
+        }
+        if (0..=5).contains(&adj.flex_mode) {
+            corr.mode = adj.flex_mode;
+        }
+        corr.threshold = adj.flex_threshold;
+        corr.convert = adj.flex_convert;
+        corr.embed_profile = adj.flex_embed;
+        if adj.black_end != base.black_end || adj.white_end != base.white_end {
+            if corr.end_points.len() < 2 { corr.end_points.resize(2, 1); }
+            corr.end_points[..2].copy_from_slice(&[adj.black_end, adj.white_end]);
         }
         corr.apply_usm = adj.apply_usm;
         corr.usm_radius = adj.usm_radius;
@@ -248,8 +223,6 @@ impl FffViewerApp {
     /// 渲染元数据面板：显示选中文件的关键 TIFF/EXIF 元数据
     pub(super) fn render_metadata_panel(&mut self, ui: &mut egui::Ui) {
         let s = self.s();
-        ui.heading(s.metadata_heading);
-        ui.separator();
 
         if let Some(detail) = &self.detail {
             ui.label(
@@ -268,17 +241,11 @@ impl FffViewerApp {
             egui::ScrollArea::vertical()
                 .auto_shrink([false; 2])
                 .show(ui, |ui| {
-                    egui::Grid::new("metadata_grid")
-                        .striped(true)
-                        .num_columns(2)
-                        .min_col_width(100.0)
-                        .show(ui, |ui| {
-                            for (key, value) in &detail.metadata {
-                                ui.strong(key);
-                                ui.label(egui::RichText::new(value).monospace());
-                                ui.end_row();
-                            }
-                        });
+                    for (key, value) in &detail.metadata {
+                        ui.colored_label(super::studio::MUTED, key);
+                        ui.add(egui::Label::new(egui::RichText::new(value).monospace()).wrap());
+                        ui.separator();
+                    }
                 });
         } else {
             ui.label(s.select_file_metadata);
@@ -288,8 +255,6 @@ impl FffViewerApp {
     /// 渲染编辑历史面板：展示 FlexColor 的编辑设置记录
     pub(super) fn render_edit_history_panel(&mut self, ui: &mut egui::Ui) {
         let s = self.s();
-        ui.heading(s.edit_history_heading);
-        ui.separator();
 
         let history = match &self.detail {
             Some(detail) => match &detail.edit_history {
@@ -412,7 +377,6 @@ impl FffViewerApp {
     /// 渲染所有标签面板：可搜索过滤的完整 TIFF/IFD 标签表
     pub(super) fn render_all_tags_panel(&mut self, ui: &mut egui::Ui) {
         let s = self.s();
-        ui.heading(s.all_tags_heading);
         ui.horizontal(|ui| {
             ui.label(s.filter);
             ui.text_edit_singleline(&mut self.tag_filter);
@@ -424,60 +388,28 @@ impl FffViewerApp {
             return;
         };
 
-        let s = self.s();
-        egui::ScrollArea::vertical()
-            .auto_shrink([false; 2])
-            .show(ui, |ui| {
-                egui::Grid::new("all_tags_grid")
-                    .striped(true)
-                    .num_columns(4)
-                    .min_col_width(40.0)
-                    .show(ui, |ui| {
-                        ui.strong(s.ifd_header);
-                        ui.strong(s.tag_header);
-                        ui.strong(s.name_header);
-                        ui.strong(s.value_header);
-                        ui.end_row();
-
-                        let filter = self.tag_filter.to_lowercase();
-                        for (ifd_name, tag_hex, tag_name, value) in &detail.all_tags {
-                            if !filter.is_empty()
-                                && !tag_name.to_lowercase().contains(&filter)
-                                && !tag_hex.to_lowercase().contains(&filter)
-                                && !ifd_name.to_lowercase().contains(&filter)
-                                && !value.to_lowercase().contains(&filter)
-                            {
-                                continue;
-                            }
-
-                            ui.label(
-                                egui::RichText::new(ifd_name)
-                                    .small()
-                                    .color(ui.visuals().hyperlink_color),
-                            );
-                            ui.label(egui::RichText::new(tag_hex).small().monospace());
-                            ui.label(tag_name);
-
-                            let display_value = if value.len() > 60 {
-                                format!("{}...", &value[..57])
-                            } else {
-                                value.clone()
-                            };
-                            ui.label(egui::RichText::new(display_value).small().monospace())
-                                .on_hover_text(value);
-
-                            ui.end_row();
-                        }
-                    });
-            });
+        let filter = self.tag_filter.to_lowercase();
+        egui::ScrollArea::vertical().id_salt("tags").show(ui, |ui| {
+            for (ifd, hex, name, value) in &detail.all_tags {
+                if !filter.is_empty() && ![ifd, hex, name, value].iter()
+                    .any(|v| v.to_lowercase().contains(&filter)) {
+                    continue;
+                }
+                ui.horizontal(|ui| {
+                    ui.colored_label(super::studio::TEAL, hex);
+                    ui.add(egui::Label::new(name).truncate()).on_hover_text(ifd);
+                });
+                ui.add(egui::Label::new(egui::RichText::new(value).monospace()
+                    .color(super::studio::MUTED)).truncate()).on_hover_text(value);
+                ui.separator();
+            }
+        });
     }
 
-    // ── ICC 色彩配置面板 ──────────────────────────────────────────
-
-    /// 渲染色彩配置面板：输入 ICC 配置文件、目标色彩空间、预设和应用/重置按钮
     pub(super) fn render_color_profile_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let s = self.s();
-        ui.heading(s.color_profile);
+        let l = super::studio::Labels(self.language);
+        ui.strong(l.t("色彩管理", "Color management"));
         ui.separator();
         let mut profile_changed = false;
 
@@ -500,7 +432,7 @@ impl FffViewerApp {
 
         // 当前选中标签：内嵌 ICC、外部配置文件或无
         let current_label = if self.use_embedded_icc && has_embedded_icc {
-            format!("📎 {}", s.use_embedded_icc)
+            format!("· {}", s.use_embedded_icc)
         } else {
             self.selected_input_profile
                 .and_then(|i| profile_names.get(i))
@@ -520,11 +452,11 @@ impl FffViewerApp {
                     self.color_status = None;
                     profile_changed = true;
                 }
-                // 📎 内嵌 ICC 选项（仅当文件有内嵌 ICC 时显示）
+                // · 内嵌 ICC 选项（仅当文件有内嵌 ICC 时显示）
                 if has_embedded_icc {
                     if ui.selectable_label(
                         self.use_embedded_icc,
-                        format!("📎 {}", s.use_embedded_icc),
+                        format!("· {}", s.use_embedded_icc),
                     ).clicked() && !self.use_embedded_icc {
                         self.use_embedded_icc = true;
                         self.selected_input_profile = None;
@@ -623,11 +555,13 @@ impl FffViewerApp {
         ui.separator();
         ui.add_space(4.0);
 
+        let input_changed = profile_changed;
+        profile_changed = false;
         // ── Target Color Space ──
         ui.strong(s.target_color_space);
         ui.add_space(2.0);
 
-        if profile_changed {
+        if input_changed {
             self.follow_flex_output = false;
         }
         let old_target = self.target_color_space;
@@ -635,23 +569,27 @@ impl FffViewerApp {
         if self.selected_correction().is_some() {
             ui.checkbox(
                 &mut self.follow_flex_output,
-                "FlexColor · Mode / Convert / ICC",
+                l.t("使用 FlexColor 输出设置", "Use FlexColor output settings"),
             );
         }
-        let current_target_label = self.target_color_space.label();
-        egui::ComboBox::from_id_salt("target_colorspace_combo")
-            .selected_text(current_target_label)
-            .width(ui.available_width() - 16.0)
-            .show_ui(ui, |ui| {
-                for &space in TargetColorSpace::ALL {
-                    if ui
-                        .selectable_value(&mut self.target_color_space, space, space.label())
-                        .clicked()
-                    {
-                        self.color_status = None;
+        if self.follow_flex_output && self.selected_correction().is_some() {
+            self.output_controls(ui, ctx, l);
+        } else {
+            let current_target_label = self.target_color_space.label();
+            egui::ComboBox::from_id_salt("target_colorspace_combo")
+                .selected_text(current_target_label)
+                .width(ui.available_width() - 16.0)
+                .show_ui(ui, |ui| {
+                    for &space in TargetColorSpace::ALL {
+                        if ui
+                            .selectable_value(&mut self.target_color_space, space, space.label())
+                            .clicked()
+                        {
+                            self.color_status = None;
+                        }
                     }
-                }
-            });
+                });
+        }
         if self.target_color_space != old_target {
             self.follow_flex_output = false;
         }
@@ -670,9 +608,9 @@ impl FffViewerApp {
             .map(|h| {
                 h.settings.iter().enumerate().map(|(i, setting)| {
                     let label = if setting.name.is_empty() {
-                        format!("📎 #{}", i)
+                        format!("· #{}", i)
                     } else {
-                        format!("📎 {}", setting.name)
+                        format!("· {}", setting.name)
                     };
                     (i, label)
                 }).collect()
@@ -737,7 +675,7 @@ impl FffViewerApp {
             self.embedded_correction_index
                 .and_then(|idx| embedded_entries.iter().find(|(i, _)| *i == idx))
                 .map(|(_, label)| label.clone())
-                .unwrap_or_else(|| format!("📎 #{}", self.embedded_correction_index.unwrap_or(0)))
+                .unwrap_or_else(|| format!("· #{}", self.embedded_correction_index.unwrap_or(0)))
         } else {
             self.selected_preset
                 .and_then(|i| self.available_presets.get(i))
@@ -800,8 +738,11 @@ impl FffViewerApp {
         if profile_changed {
             self.apply_color_profile(ctx);
             self.save_sidecar();
-        } else if old_target != self.target_color_space || old_follow != self.follow_flex_output {
-            // Switching the output must not reload the preset over manual edits.
+        } else if input_changed || old_target != self.target_color_space || old_follow != self.follow_flex_output {
+            // Switching input or output profile keeps all current adjustments.
+            if input_changed {
+                self.active_icc_data = self.input_profile_bytes();
+            }
             self.rebuild_texture_from_base(ctx);
             self.save_sidecar();
         }
@@ -810,97 +751,25 @@ impl FffViewerApp {
         ui.separator();
         ui.add_space(4.0);
 
-        // ── Apply / Reset buttons ──
-        ui.horizontal(|ui| {
-            let can_apply = self.detail.is_some()
-                && (self.selected_input_profile.is_some()
-                    || self.use_embedded_icc
-                    || self.selected_preset.is_some()
-                    || self.use_embedded_correction);
-
-            if ui
-                .add_enabled(can_apply, egui::Button::new(s.apply_profile))
-                .clicked()
-            {
-                self.loading_status = LoadingStatus::ApplyingColorProfile;
-                self.apply_color_profile(ctx);
-                self.loading_status = LoadingStatus::Idle;
-                self.save_sidecar();
-            }
-
-            if ui.button(s.reset_profile).clicked() {
-                self.reset_color_profile(ctx);
-                self.save_sidecar();
-            }
-        });
+        if ui.button(s.reset_profile).clicked() {
+            self.reset_color_profile(ctx);
+            self.save_sidecar();
+        }
 
         // Status message
         if let Some(status) = &self.color_status {
             ui.add_space(8.0);
             let is_error = status.starts_with('❌');
-            let color = if is_error {
-                if ui.visuals().dark_mode {
-                    egui::Color32::from_rgb(255, 100, 100)
-                } else {
-                    egui::Color32::from_rgb(200, 0, 0)
-                }
-            } else {
-                if ui.visuals().dark_mode {
-                    egui::Color32::from_rgb(100, 255, 100)
-                } else {
-                    egui::Color32::from_rgb(0, 140, 0)
-                }
-            };
+            let color = if is_error { egui::Color32::LIGHT_RED } else { super::studio::TEAL };
             ui.label(egui::RichText::new(status).color(color));
         }
 
-        // ── Show correction details: embedded or selected preset ──
-        let active_correction: Option<(String, flexcolor::ImageCorrection)> = if self.use_embedded_correction {
-            let emb_idx = self.embedded_correction_index;
-            self.detail.as_ref()
-                .and_then(|d| d.edit_history.as_ref())
-                .and_then(|h| {
-                    let idx = emb_idx.unwrap_or(
-                        h.current_index.min(h.settings.len().saturating_sub(1))
-                    );
-                    h.settings.get(idx).map(|setting| {
-                        let label = if setting.name.is_empty() {
-                            format!("📎 #{}", idx)
-                        } else {
-                            format!("📎 {}", setting.name)
-                        };
-                        (label, setting.correction.clone())
-                    })
-                })
-        } else if let Some(idx) = self.selected_preset {
-            self.available_presets.get(idx).and_then(|preset| {
-                std::fs::read_to_string(&preset.path).ok().and_then(|xml_data| {
-                    flexcolor::parse_settings_xml(&xml_data)
-                        .map(|corr| (format!("📋 {}", preset.name), corr))
-                })
-            })
-        } else {
-            None
-        };
-
-        if let Some((title, correction)) = active_correction {
-            ui.add_space(12.0);
+        if let Some(correction) = self.effective_correction() {
             ui.separator();
-            ui.add_space(4.0);
-            ui.strong(
-                egui::RichText::new(&title)
-                    .color(ui.visuals().hyperlink_color),
-            );
-
-            egui::ScrollArea::vertical()
-                .auto_shrink([false; 2])
-                .show(ui, |ui| {
-                    Self::render_correction_details(
-                        ui,
-                        &correction,
-                        self.language,
-                    );
-                });
+            let title = super::studio::Labels(self.language).t("当前生效参数", "Effective settings");
+            ui.collapsing(title, |ui| {
+                Self::render_correction_details(ui, &correction, self.language);
+            });
         }
     }
 
@@ -955,7 +824,9 @@ impl FffViewerApp {
 
         // 叠加曲线 override
         if let Some(ref curves) = config.curve_points_override {
-            self.curve_points = curves.clone();
+            for (dst, src) in self.curve_points.iter_mut().zip(curves) {
+                if src.len() >= 2 { *dst = src.clone(); }
+            }
         }
 
         self.histogram_needs_update = true;
@@ -963,7 +834,7 @@ impl FffViewerApp {
     }
 
     /// 将当前状态保存为 sidecar XML 文件（仅写与 baseline 不同的字段）
-    pub(super) fn save_sidecar(&self) {
+    pub(super) fn save_sidecar(&mut self) {
         let path = match &self.detail {
             Some(d) => &d.path,
             None => return,
@@ -1009,6 +880,8 @@ impl FffViewerApp {
 
         if let Err(e) = sidecar::save(path, &config) {
             log::error!("Failed to save sidecar: {}", e);
+            self.color_status = Some(format!("❌ {} · {e}", super::studio::Labels(self.language)
+                .t("调整未能保存到本机", "Could not save local adjustments")));
         } else {
             log::debug!("Saved sidecar: {}", sidecar::sidecar_path(path).display());
         }
@@ -1062,12 +935,8 @@ impl FffViewerApp {
         }
     }
 
-    /// 应用色彩配置：先做底片处理（负片反转+色阶），再做 ICC 色彩空间转换
-    pub(super) fn apply_color_profile(&mut self, ctx: &egui::Context) {
-        let s = self.s();
-
-        // Determine input ICC data
-        let input_icc = if self.use_embedded_icc {
+    fn input_profile_bytes(&self) -> Option<Vec<u8>> {
+        if self.use_embedded_icc {
             self.detail
                 .as_ref()
                 .and_then(|d| d.embedded_icc.clone())
@@ -1077,38 +946,19 @@ impl FffViewerApp {
                 .and_then(|p| std::fs::read(&p.path).ok())
         } else {
             None
-        };
+        }
+    }
+
+    /// 应用色彩配置：先做底片处理（负片反转+色阶），再做 ICC 色彩空间转换
+    pub(super) fn apply_color_profile(&mut self, ctx: &egui::Context) {
+        let s = self.s();
+
+        self.studio.edit.clear();
+        // Determine input ICC data
+        let input_icc = self.input_profile_bytes();
 
         // Load preset correction: either from embedded edit history or from selected preset file
-        let preset_correction = if self.use_embedded_correction {
-            let emb_idx = self.embedded_correction_index;
-            self.detail.as_ref().and_then(|d| {
-                d.edit_history.as_ref().and_then(|h| {
-                    if h.settings.is_empty() {
-                        None
-                    } else {
-                        let idx = emb_idx.unwrap_or(
-                            h.current_index.min(h.settings.len() - 1)
-                        );
-                        h.settings.get(idx).map(|s| s.correction.clone())
-                    }
-                })
-            })
-        } else {
-            self.selected_preset.and_then(|idx| {
-                self.available_presets.get(idx).and_then(|p| {
-                    std::fs::read_to_string(&p.path)
-                        .ok()
-                        .and_then(|xml| flexcolor::parse_settings_xml(&xml))
-                })
-            })
-        };
-
-        // Need either ICC or preset (or both)
-        if input_icc.is_none() && preset_correction.is_none() {
-            self.color_status = Some(format!("❌ {}: no ICC or preset", s.profile_error));
-            return;
-        }
+        let preset_correction = self.selected_correction();
 
         let Some(detail) = &self.detail else {
             return;
@@ -1206,6 +1056,11 @@ impl FffViewerApp {
         }
 
         if let Some(ref correction) = preset_correction {
+            self.manual_adjust.flex_convert = correction.convert;
+            self.manual_adjust.flex_embed = correction.embed_profile;
+            self.manual_adjust.flex_threshold = correction.threshold;
+            self.manual_adjust.black_end = correction.end_points.first().copied().unwrap_or(1);
+            self.manual_adjust.white_end = correction.end_points.get(1).copied().unwrap_or(1);
             self.manual_adjust.apply_levels = correction.apply_histogram;
             self.manual_adjust.apply_saturation = correction.apply_cc;
             self.manual_adjust.apply_contrast = correction.apply_sliders;
@@ -1224,29 +1079,22 @@ impl FffViewerApp {
             self.manual_adjust.film_curve = correction.film_curve;
             self.manual_adjust.film_gamma = correction.gamma;
 
-            // 将滑块参数（饱和度/EV/对比度/亮度/阴影深度/中间调）映射到手柄
-            if correction.apply_sliders
-                && (correction.ev - 1.0).abs() > 0.001
-                && correction.ev > 0.0
-            {
-                self.manual_adjust.exposure = correction.ev.log2() as f32;
-            }
-            self.manual_adjust.color_temperature = correction.color_temperature as f32;
-            self.manual_adjust.tint = correction.tint as f32;
+            // Scanner exposure and white balance are viewer offsets, independent
+            // of embedded camera metadata. The neutral values must be zero.
             // 提取色彩校正矩阵
-            if correction.apply_cc && correction.color_corr.len() == 36 {
+            if correction.color_corr.len() == 36 {
                 let mut arr = [0i64; 36];
                 for (i, &v) in correction.color_corr.iter().enumerate() {
                     arr[i] = v;
                 }
                 self.manual_adjust.color_corr = arr;
-                self.manual_adjust.apply_color_corr = true;
+                self.manual_adjust.apply_color_corr = correction.apply_cc;
             } else {
                 self.manual_adjust.color_corr = [0i64; 36];
                 self.manual_adjust.apply_color_corr = false;
             }
             // 提取渐变曲线开关
-            self.manual_adjust.apply_curves = correction.apply_curves && !correction.gradations.is_empty();
+            self.manual_adjust.apply_curves = correction.apply_curves;
             // 提取 USM 锐化参数
             self.manual_adjust.apply_usm = correction.apply_usm;
             self.manual_adjust.usm_amount = correction.usm_amount;
@@ -1291,13 +1139,6 @@ impl FffViewerApp {
             }
             self.curve_channel = 0;
             self.curve_dragging = None;
-            // 同步到两组手柄状态
-            self.levels_processed = HistogramLevels {
-                black: self.manual_adjust.levels_black,
-                gamma: self.manual_adjust.levels_gamma,
-                white: self.manual_adjust.levels_white,
-            };
-            self.levels_raw = self.levels_processed.clone();
         }
 
         // 第3步：保存各阶段 16-bit 基准图像
@@ -1316,8 +1157,6 @@ impl FffViewerApp {
 
         // 保存当前调整状态为基线（重置按钮恢复到此状态）
         self.baseline_adjust = self.manual_adjust.clone();
-        self.baseline_levels_processed = self.levels_processed.clone();
-        self.baseline_levels_raw = self.levels_raw.clone();
         self.baseline_curve_points = self.curve_points.clone();
 
         self.histogram_needs_update = true;
@@ -1341,6 +1180,7 @@ impl FffViewerApp {
     /// 重置色彩配置到默认状态，重新解码预览并应用嵌入校正
     pub(super) fn reset_color_profile(&mut self, ctx: &egui::Context) {
         self.follow_flex_output = cfg!(windows);
+        self.use_embedded_correction = false;
         self.selected_input_profile = None;
         self.selected_preset = None;
         self.use_embedded_icc = false;
@@ -1362,125 +1202,24 @@ impl FffViewerApp {
         // 根据嵌入校正的 InputProfile 自动匹配 ICC 配置文件
         self.auto_select_input_profile();
 
-        if self.selected_input_profile.is_some() || self.use_embedded_correction {
-            // 有 ICC 或嵌入校正时走完整管线
-            self.apply_color_profile(ctx);
-        } else {
-            // 无 ICC 无嵌入校正：回退到原始预览
-            if let Some(detail) = &mut self.detail {
-                if let Some(img) = detail.tiff.decode_preview_downscaled(DISPLAY_MAX_DIM) {
-                    detail.raw_rgb = Some(to_rgb16(&img));
-                    detail.base_rgb = Some(to_rgb16(&img));
-                }
-            }
-            self.histogram_needs_update = true;
-            self.rebuild_texture_from_base(ctx);
-        }
+        self.apply_color_profile(ctx);
         log::info!("Color profile reset");
     }
 
-    /// 当用户更改胶片类型时，使用新的 film_type 重新处理管线。
-    /// 从 preview_raw（原始解码预览）重新开始胶片处理。
-    pub(super) fn reprocess_with_film_type(&mut self, ctx: &egui::Context) {
-        let new_film_type = self.manual_adjust.film_type;
-        log::info!("Reprocessing with film_type={}, use_embedded={}, emb_idx={:?}",
-            new_film_type, self.use_embedded_correction, self.embedded_correction_index);
-
-        let Some(detail) = &self.detail else {
-            log::warn!("reprocess_with_film_type: no detail");
-            return;
-        };
-        let Some(preview_raw) = detail.preview_raw.as_ref() else {
-            log::warn!("reprocess_with_film_type: no preview_raw, falling back to apply_color_profile");
-            self.apply_color_profile(ctx);
-            return;
-        };
-
-        let mut result = image::DynamicImage::ImageRgb16(preview_raw.clone());
-
-        // 构建临时 correction，使用新的 film_type
-        let correction = if self.use_embedded_correction {
-            let emb_idx = self.embedded_correction_index;
-            detail.edit_history.as_ref().and_then(|h| {
-                if h.settings.is_empty() { return None; }
-                let idx = emb_idx.unwrap_or(h.current_index.min(h.settings.len() - 1));
-                h.settings.get(idx).map(|s| {
-                    let mut c = s.correction.clone();
-                    c.film_type = new_film_type;
-                    c
-                })
-            })
-        } else if let Some(preset_idx) = self.selected_preset {
-            self.available_presets.get(preset_idx).and_then(|p| {
-                std::fs::read_to_string(&p.path)
-                    .ok()
-                    .and_then(|xml| flexcolor::parse_settings_xml(&xml))
-                    .map(|mut c| { c.film_type = new_film_type; c })
-            })
-        } else {
-            detail.edit_history.as_ref().and_then(|h| {
-                if h.settings.is_empty() { return None; }
-                let idx = self.embedded_correction_index
-                    .unwrap_or(h.current_index.min(h.settings.len() - 1));
-                h.settings.get(idx).map(|s| {
-                    let mut c = s.correction.clone();
-                    c.film_type = new_film_type;
-                    c
-                })
-            })
-        };
-
-        if let Some(ref correction) = correction {
-            log::info!("reprocess_with_film_type: applying film processing with film_type={}, highlight={:?}",
-                correction.film_type, correction.highlight);
-            result = color::apply_film_processing(&result, correction);
-
-            let scanner_rgb = to_rgb16(&result);
-
-            // 重新提取负片胶片曲线（C-41 和 BW 都从缩略图提取）
-            if correction.film_type == 1 || correction.film_type == 2 {
-                if let Some(detail) = &self.detail {
-                    if let Some((thumb_8, preview_16)) = detail.tiff.decode_thumbnail_pair() {
-                        self.extracted_film_lut = color::extract_film_curve(
-                            &thumb_8, &preview_16, correction,
-                        );
-                    }
+    pub(super) fn preview_correction(&self) -> Option<flexcolor::ImageCorrection> {
+        let mut corr = self.effective_correction()?;
+        let detail = self.detail.as_ref()?;
+        if let Some(raw) = detail.preview_raw.as_ref() {
+            // Crop coordinates are in centimetres at the original resolution.
+            if let Some((w, h)) = detail.tiff.export_dimensions() {
+                let sx = raw.width() as f64 / f64::from(w);
+                let sy = raw.height() as f64 / f64::from(h);
+                for (v, scale) in corr.geometry.crop_cm.iter_mut().zip([sx, sy, sx, sy]) {
+                    *v *= scale;
                 }
-            } else {
-                self.extracted_film_lut = None;
-            }
-
-            // 存储 scanner 空间数据（反转后、色阶前）
-            if let Some(detail) = &mut self.detail {
-                detail.raw_rgb = Some(scanner_rgb.clone());
-                detail.base_rgb = Some(scanner_rgb);
-            }
-
-            self.manual_adjust.apply_levels = correction.apply_histogram;
-            self.manual_adjust.apply_saturation = correction.apply_cc;
-            self.manual_adjust.apply_contrast = correction.apply_sliders;
-            self.manual_adjust.apply_brightness = correction.apply_sliders;
-            self.manual_adjust.apply_shadow_depth = correction.apply_sliders;
-            self.manual_adjust.saturation = correction.saturation as f32;
-            self.manual_adjust.exposure = 0.;
-            self.manual_adjust.contrast = correction.contrast as f32;
-            self.manual_adjust.brightness = correction.brightness as f32;
-            self.manual_adjust.lightness = correction.lightness as f32;
-            // 从色彩方案加载色阶到手柄（负片自动翻转）
-            Self::load_levels_from_correction(&mut self.manual_adjust, correction);
-            self.manual_adjust.film_curve = correction.film_curve;
-            self.manual_adjust.film_gamma = correction.gamma;
-        } else {
-            log::warn!("reprocess_with_film_type: no correction found");
-            let rgb16 = to_rgb16(&result);
-            if let Some(detail) = &mut self.detail {
-                detail.raw_rgb = Some(rgb16.clone());
-                detail.base_rgb = Some(rgb16);
             }
         }
-
-        self.histogram_needs_update = true;
-        self.rebuild_texture_from_base(ctx);
+        Some(corr)
     }
 
     /// 新管线：raw_rgb（scanner 空间）→ 渐变曲线 → 扫描仪色阶 → ICC → 显示调整 → 纹理。
@@ -1490,16 +1229,8 @@ impl FffViewerApp {
         let Some(legacy) = detail.raw_rgb.as_ref().or(detail.base_rgb.as_ref()) else {
             return;
         };
-        let adjusted = if let Some(mut corr) = self.effective_correction() {
+        let adjusted = if let Some(corr) = self.preview_correction() {
             let raw = detail.preview_raw.as_ref().unwrap_or(legacy);
-            // Crop coordinates are in centimetres at the original resolution.
-            if let Some((w, h)) = detail.tiff.export_dimensions() {
-                let sx = raw.width() as f64 / f64::from(w);
-                let sy = raw.height() as f64 / f64::from(h);
-                for (v, scale) in corr.geometry.crop_cm.iter_mut().zip([sx, sy, sx, sy]) {
-                    *v *= scale;
-                }
-            }
             let flex_base_img = image::DynamicImage::ImageRgb16(raw.clone());
             log::debug!(
                 "[viewer] flex path | film_type={} gamma={} contrast={} brightness={} lightness={} sat={} hist={} curves={} cc={}",
@@ -1568,119 +1299,7 @@ impl FffViewerApp {
         }
     }
 
-    /// 将当前 `manual_adjust` 中的色阶手柄保存到两组存储（raw/processed 始终同步）。
-    #[allow(dead_code)]
-    fn save_levels_to_source(&mut self) {
-        let levels = HistogramLevels {
-            black: self.manual_adjust.levels_black,
-            gamma: self.manual_adjust.levels_gamma,
-            white: self.manual_adjust.levels_white,
-        };
-        self.levels_processed = levels.clone();
-        self.levels_raw = levels;
-    }
-
-    /// 从存储恢复色阶手柄到 `manual_adjust`（两组存储始终同步，使用 processed）。
-    #[allow(dead_code)]
-    fn load_levels_from_source(&mut self) {
-        self.manual_adjust.levels_black = self.levels_processed.black;
-        self.manual_adjust.levels_gamma = self.levels_processed.gamma;
-        self.manual_adjust.levels_white = self.levels_processed.white;
-    }
-
-    /// 计算原始直方图。
-    /// - 256-bin 显示直方图：基于 preview_raw（原始扫描数据），使用 per-channel
-    ///   highlight 反转公式 `bin = (hi_ch - raw) * 255 / hi_ch` 模拟 FlexColor 风格。
-    ///   正片模式下退化为简单的 `raw >> 8` 映射。
-    /// - 65536-bin 精确直方图：基于 raw_rgb（反转后数据），用于自动色阶百分位计算。
-    /// 处理后直方图在 rebuild_texture_from_base() 中从渲染结果计算。
-    pub(super) fn compute_histogram(&mut self) {
-        let Some(detail) = &self.detail else {
-            self.histogram_raw = None;
-            self.histogram_raw_16 = None;
-            return;
-        };
-
-        // ── 65536-bin 精确直方图（从反转后数据，用于自动色阶） ──
-        let source_img = detail.raw_rgb.as_ref().or(detail.base_rgb.as_ref());
-        let Some(base) = source_img else {
-            self.histogram_raw = None;
-            self.histogram_raw_16 = None;
-            return;
-        };
-
-        let mut hist_16: Vec<Vec<u32>> = vec![vec![0u32; 65536]; 3];
-        for pixel in base.pixels() {
-            let [r16, g16, b16] = pixel.0;
-            hist_16[0][r16 as usize] += 1;
-            hist_16[1][g16 as usize] += 1;
-            hist_16[2][b16 as usize] += 1;
-        }
-
-        // ── 256-bin 显示直方图 ──
-        // 从原始扫描数据 + per-channel highlight 反转计算，模拟 FlexColor 原始直方图显示。
-        let mut hist = Box::new([[0u32; 256]; 4]);
-
-        // 获取 per-channel highlight (16-bit) 用于反转公式
-        let highlights: Option<[u32; 3]> = detail.edit_history.as_ref().and_then(|h| {
-            if h.settings.is_empty() {
-                None
-            } else {
-                let idx = h.current_index.min(h.settings.len() - 1);
-                let corr = &h.settings[idx].correction;
-                if corr.film_type == 1 || corr.film_type == 2 {
-                    Some([
-                        corr.highlight[1] as u32 * 4, // R highlight → 16-bit
-                        corr.highlight[2] as u32 * 4, // G
-                        corr.highlight[3] as u32 * 4, // B
-                    ])
-                } else {
-                    None // 正片不使用反转
-                }
-            }
-        });
-
-        if let (Some(hi), Some(raw)) = (highlights, detail.preview_raw.as_ref()) {
-            // 负片：per-channel highlight 反转 — bin = (hi_ch - raw) * 255 / hi_ch
-            for pixel in raw.pixels() {
-                for ch in 0..3 {
-                    let v = pixel.0[ch] as u32;
-                    let bin = if v >= hi[ch] {
-                        0
-                    } else {
-                        ((hi[ch] - v) * 255 / hi[ch]) as usize
-                    };
-                    hist[ch][bin.min(255)] += 1;
-                }
-            }
-        } else {
-            // 正片或无原始数据：从 65536-bin 直方图简单派生
-            for ch in 0..3 {
-                for i in 0..65536 {
-                    hist[ch][i >> 8] += hist_16[ch][i];
-                }
-            }
-        }
-
-        for i in 0..256 {
-            hist[3][i] = hist[0][i].max(hist[1][i]).max(hist[2][i]);
-        }
-
-        // 诊断日志
-        for ch in 0..3 {
-            let min_8 = hist[ch].iter().position(|&c| c > 0).unwrap_or(0);
-            let max_8 = hist[ch].iter().rposition(|&c| c > 0).unwrap_or(0);
-            let ch_name = ["R", "G", "B"][ch];
-            log::info!("Raw histogram {}: 256bin=[{}-{}]",
-                ch_name, min_8, max_8);
-        }
-
-        self.histogram_raw = Some(hist);
-        self.histogram_raw_16 = Some(hist_16);
-        self.histogram_needs_update = false;
-    }
-
-    /// 根据 65536-bin 直方图按指定百分位计算黑白点（返回 0-255 浮点精度值）。
+    /// 根据输入直方图按指定百分位计算黑白点（返回 0-255 浮点精度值）。
     /// `black_pct`：黑点裁切百分比（如 0.05 表示 0.05%）。
     /// `white_pct`：白点裁切百分比（如 0.1 表示 0.1%）。
     pub(super) fn auto_percentile_levels(hist: &[u32], black_pct: f32, white_pct: f32) -> (f32, f32) {
@@ -1705,1134 +1324,7 @@ impl FffViewerApp {
             cumsum += count as u64;
             if cumsum >= hi_target { w = i as f32 * scale; break; }
         }
-        (b, w.max(b + 0.1))
-    }
-
-    /// 渲染单通道色阶区段：直方图 + 渐变轨道 + 可拖拽黑/灰/白三角手柄。
-    /// `auto_bw`：从 65536-bin 直方图预计算的精确黑白点 (black, white)。
-    /// `is_master`：true 时 Gamma 显示为 0.01-3.00（左高右低），false 时显示为 0-255 位置值。
-    /// 返回 true 表示有值被修改。
-    pub(super) fn render_levels_section(
-        ui: &mut egui::Ui,
-        section_id: egui::Id,
-        title: &str,
-        hist: Option<&[u32; 256]>,
-        bar_color: egui::Color32,
-        auto_bw: Option<(f32, f32)>,
-        black: &mut f32,
-        gamma: &mut f32,
-        white: &mut f32,
-        hist_scale: config::HistogramScale,
-        is_master: bool,
-    ) -> bool {
-        let mut changed = false;
-        let avail_w = ui.available_width();
-
-        // Title row with "A" (auto-levels) button on the right
-        let auto_clicked = ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(title).small().strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add(egui::Button::new(egui::RichText::new("A").small())
-                    .min_size(egui::vec2(16.0, 0.0)))
-                    .on_hover_text("Auto-set levels (16-bit precision)")
-                    .clicked()
-            }).inner
-        }).inner;
-
-        if auto_clicked {
-            if let Some((b, w)) = auto_bw {
-                *black = b;
-                *white = w;
-                *gamma = 1.0;
-                changed = true;
-            }
-        }
-
-        // ── Histogram bars ───────────────────────────────────────────────
-        let hist_h = 55.0_f32;
-        let (hist_rect, _) = ui.allocate_exact_size(egui::vec2(avail_w, hist_h), egui::Sense::hover());
-        let painter = ui.painter_at(hist_rect);
-        painter.rect_filled(hist_rect, 2.0, egui::Color32::from_gray(18));
-
-        if let Some(h_arr) = hist {
-            // Highlight the actual data range with a slightly lighter background
-            let first_nz = h_arr.iter().position(|&c| c > 0);
-            let last_nz  = h_arr.iter().rposition(|&c| c > 0);
-            if let (Some(lo), Some(hi)) = (first_nz, last_nz) {
-                let x1 = hist_rect.left() + lo as f32 / 255.0 * hist_rect.width();
-                let x2 = hist_rect.left() + (hi + 1) as f32 / 255.0 * hist_rect.width();
-                painter.rect_filled(
-                    egui::Rect::from_x_y_ranges(x1..=x2, hist_rect.top()..=hist_rect.bottom()),
-                    0.0,
-                    egui::Color32::from_gray(28),
-                );
-            }
-
-            let max_v = h_arr.iter().copied().max().unwrap_or(1).max(1) as f32;
-            let w = hist_rect.width();
-            let bar_w = (w / 256.0).max(1.0);
-            let scale = hist_scale;
-            for i in 0..256 {
-                let count = h_arr[i] as f32;
-                if count < 0.5 { continue; }
-                let bar_h = (scale.map(count, max_v) * hist_h).ceil().min(hist_h);
-                let x = hist_rect.left() + i as f32 / 255.0 * w;
-                painter.rect_filled(
-                    egui::Rect::from_min_size(
-                        egui::pos2(x, hist_rect.bottom() - bar_h),
-                        egui::vec2(bar_w, bar_h),
-                    ),
-                    0.0,
-                    bar_color,
-                );
-            }
-        }
-
-        // Marker lines on histogram for current black/white points
-        let bx_hist = hist_rect.left() + *black / 255.0 * hist_rect.width();
-        let wx_hist = hist_rect.left() + *white / 255.0 * hist_rect.width();
-        painter.line_segment(
-            [egui::pos2(bx_hist, hist_rect.top()), egui::pos2(bx_hist, hist_rect.bottom())],
-            egui::Stroke::new(1.5, egui::Color32::from_rgba_unmultiplied(80, 130, 255, 220)),
-        );
-        painter.line_segment(
-            [egui::pos2(wx_hist, hist_rect.top()), egui::pos2(wx_hist, hist_rect.bottom())],
-            egui::Stroke::new(1.5, egui::Color32::from_rgba_unmultiplied(255, 230, 50, 220)),
-        );
-
-        // ── Gradient track ───────────────────────────────────────────────
-        let track_h = 22.0_f32;
-        let (track_rect, _) = ui.allocate_exact_size(egui::vec2(avail_w, track_h), egui::Sense::hover());
-        let track_painter = ui.painter_at(track_rect);
-
-        // Draw black→white gradient strip
-        let steps = 64u32;
-        let step_w = track_rect.width() / steps as f32;
-        for i in 0..steps {
-            let t = i as f32 / (steps - 1) as f32;
-            let gray = (t * 255.0) as u8;
-            track_painter.rect_filled(
-                egui::Rect::from_min_size(
-                    egui::pos2(track_rect.left() + i as f32 * step_w, track_rect.top()),
-                    egui::vec2(step_w + 0.5, track_h),
-                ),
-                0.0,
-                egui::Color32::from_gray(gray),
-            );
-        }
-
-        // Triangle handle positions
-        let bx = track_rect.left() + *black / 255.0 * track_rect.width();
-        let wx = track_rect.left() + *white / 255.0 * track_rect.width();
-        // 统一公式：t = 0.5^(1/gamma)，gamma=1.0 → t=0.5（中性）
-        let t_gamma = 0.5_f32.powf(1.0 / (*gamma).max(0.01));
-        let gx = bx + t_gamma * (wx - bx);
-        let center_y = track_rect.center().y;
-        let tri_h = track_h * 0.75;
-        let tri_w = tri_h * 0.8;
-
-        // Draw gamma handle first (sits between black and white)
-        track_painter.add(egui::Shape::convex_polygon(
-            vec![
-                egui::pos2(gx, center_y - tri_h / 2.0),
-                egui::pos2(gx - tri_w / 2.0, center_y + tri_h / 2.0),
-                egui::pos2(gx + tri_w / 2.0, center_y + tri_h / 2.0),
-            ],
-            egui::Color32::from_gray(190),
-            egui::Stroke::new(1.0, egui::Color32::from_gray(80)),
-        ));
-        // Black handle
-        track_painter.add(egui::Shape::convex_polygon(
-            vec![
-                egui::pos2(bx, center_y - tri_h / 2.0),
-                egui::pos2(bx - tri_w / 2.0, center_y + tri_h / 2.0),
-                egui::pos2(bx + tri_w / 2.0, center_y + tri_h / 2.0),
-            ],
-            egui::Color32::from_rgb(30, 60, 180),
-            egui::Stroke::new(1.0, egui::Color32::WHITE),
-        ));
-        // White handle
-        track_painter.add(egui::Shape::convex_polygon(
-            vec![
-                egui::pos2(wx, center_y - tri_h / 2.0),
-                egui::pos2(wx - tri_w / 2.0, center_y + tri_h / 2.0),
-                egui::pos2(wx + tri_w / 2.0, center_y + tri_h / 2.0),
-            ],
-            egui::Color32::from_rgb(240, 215, 50),
-            egui::Stroke::new(1.0, egui::Color32::from_gray(60)),
-        ));
-
-        // ── Drag interaction ─────────────────────────────────────────────
-        let hit_w = tri_w + 6.0;
-
-        let r_white = ui.interact(
-            egui::Rect::from_center_size(egui::pos2(wx, center_y), egui::vec2(hit_w, track_h)),
-            section_id.with("w"),
-            egui::Sense::drag(),
-        );
-        if r_white.dragged() {
-            *white = (*white + r_white.drag_delta().x / track_rect.width() * 255.0)
-                .clamp(*black + 0.1, 255.0);
-            changed = true;
-        }
-
-        let r_black = ui.interact(
-            egui::Rect::from_center_size(egui::pos2(bx, center_y), egui::vec2(hit_w, track_h)),
-            section_id.with("b"),
-            egui::Sense::drag(),
-        );
-        if r_black.dragged() {
-            *black = (*black + r_black.drag_delta().x / track_rect.width() * 255.0)
-                .clamp(0.0, *white - 0.1);
-            changed = true;
-        }
-
-        let r_gamma = ui.interact(
-            egui::Rect::from_center_size(egui::pos2(gx, center_y), egui::vec2(hit_w, track_h)),
-            section_id.with("g"),
-            egui::Sense::drag(),
-        );
-        if r_gamma.dragged() {
-            let range = (wx - bx).max(1.0);
-            let new_gx = (gx + r_gamma.drag_delta().x).clamp(bx + 1.0, wx - 1.0);
-            let t = (new_gx - bx) / range;
-            if t > 0.001 && t < 0.999 {
-                let gamma_max = if is_master { 3.00 } else { 99.0 };
-                *gamma = (0.5_f32.ln() / t.ln()).clamp(0.01, gamma_max);
-            }
-            changed = true;
-        }
-
-        // ── Compact numeric inputs below the track ───────────────────────
-        let max_black = (*white - 0.1).max(0.0);
-        let min_white = (*black + 0.1).min(255.0);
-        ui.columns(3, |cols| {
-            if cols[0].add(
-                egui::DragValue::new(black).range(0.0..=max_black).max_decimals(2).speed(0.25),
-            ).on_hover_text("Black point").changed() { changed = true; }
-
-            if is_master {
-                // RGB Master: 显示 Gamma 值，范围 0.01-3.00（左=3.00亮, 右=0.01暗）
-                if cols[1].add(
-                    egui::DragValue::new(gamma).range(0.01..=3.00).max_decimals(2).speed(0.01),
-                ).on_hover_text("Midtone gamma").changed() { changed = true; }
-            } else {
-                // R/G/B 通道: 显示 Gray 值（gamma × 128），范围 0-255
-                let mut gray_val = (*gamma * 128.0).clamp(0.0, 255.0);
-                let resp = cols[1].add(
-                    egui::DragValue::new(&mut gray_val).range(0.0..=255.0).max_decimals(0).speed(0.5),
-                );
-                if resp.on_hover_text("Midtone gray").changed() {
-                    *gamma = (gray_val / 128.0).clamp(0.01, 99.0);
-                    changed = true;
-                }
-            }
-
-            if cols[2].add(
-                egui::DragValue::new(white).range(min_white..=255.0).max_decimals(2).speed(0.25),
-            ).on_hover_text("White point").changed() { changed = true; }
-        });
-
-        changed
-    }
-
-    /// 渲染曲线编辑器：通道选择 + 可视化曲线图 + 控制点拖拽交互。
-    /// 返回 true 表示曲线数据已修改，需要重建纹理。
-    fn render_curve_editor(
-        ui: &mut egui::Ui,
-        curve_points: &mut Vec<Vec<(i64, i64, i64)>>,
-        curve_channel: &mut usize,
-        curve_dragging: &mut Option<usize>,
-        reset_label: &str,
-    ) -> bool {
-        let mut changed = false;
-
-        // ── 通道选择按钮 ──
-        ui.horizontal(|ui| {
-            let channels = ["RGB", "R", "G", "B", "C", "M", "Y"];
-            let colors = [
-                egui::Color32::from_gray(200),
-                egui::Color32::from_rgb(255, 80, 80),
-                egui::Color32::from_rgb(80, 200, 80),
-                egui::Color32::from_rgb(80, 120, 255),
-                egui::Color32::from_rgb(0, 200, 200),
-                egui::Color32::from_rgb(200, 0, 200),
-                egui::Color32::from_rgb(200, 200, 0),
-            ];
-            for (i, &label) in channels.iter().enumerate() {
-                let selected = *curve_channel == i;
-                let text = egui::RichText::new(label).small();
-                let text = if selected { text.color(colors[i]) } else { text };
-                if ui.selectable_label(selected, text).clicked() {
-                    *curve_channel = i;
-                    *curve_dragging = None;
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button(reset_label).clicked() {
-                    let ch = *curve_channel;
-                    if ch < curve_points.len() {
-                        curve_points[ch] = vec![(0, 0, 0), (255, 255, 0)];
-                        changed = true;
-                    }
-                }
-            });
-        });
-
-        // ── 曲线图绘制 ──
-        let avail_w = ui.available_width();
-        let graph_size = avail_w.min(256.0).max(120.0);
-        let (graph_rect, response) = ui.allocate_exact_size(
-            egui::vec2(graph_size, graph_size),
-            egui::Sense::click_and_drag(),
-        );
-        let painter = ui.painter_at(graph_rect);
-
-        // 背景
-        painter.rect_filled(graph_rect, 2.0, egui::Color32::from_gray(24));
-
-        // 网格线（4×4）
-        let grid_color = egui::Color32::from_gray(45);
-        for i in 1..4 {
-            let frac = i as f32 / 4.0;
-            let x = graph_rect.left() + frac * graph_rect.width();
-            let y = graph_rect.top() + frac * graph_rect.height();
-            painter.line_segment(
-                [egui::pos2(x, graph_rect.top()), egui::pos2(x, graph_rect.bottom())],
-                egui::Stroke::new(0.5, grid_color),
-            );
-            painter.line_segment(
-                [egui::pos2(graph_rect.left(), y), egui::pos2(graph_rect.right(), y)],
-                egui::Stroke::new(0.5, grid_color),
-            );
-        }
-
-        // 对角线（恒等映射参考线）
-        painter.line_segment(
-            [egui::pos2(graph_rect.left(), graph_rect.bottom()),
-             egui::pos2(graph_rect.right(), graph_rect.top())],
-            egui::Stroke::new(0.5, egui::Color32::from_gray(60)),
-        );
-
-        let ch = *curve_channel;
-        if ch >= curve_points.len() { return changed; }
-
-        // 曲线通道颜色
-        let curve_color = match ch {
-            1 => egui::Color32::from_rgb(255, 80, 80),
-            2 => egui::Color32::from_rgb(80, 200, 80),
-            3 => egui::Color32::from_rgb(80, 120, 255),
-            4 => egui::Color32::from_rgb(0, 200, 200),
-            5 => egui::Color32::from_rgb(200, 0, 200),
-            6 => egui::Color32::from_rgb(200, 200, 0),
-            _ => egui::Color32::from_gray(220),
-        };
-
-        // 绘制曲线（用 LUT 生成平滑曲线）
-        let lut = color::build_curve_lut(&curve_points[ch]);
-        let mut curve_line: Vec<egui::Pos2> = Vec::with_capacity(256);
-        for i in 0..256 {
-            let x = graph_rect.left() + i as f32 / 255.0 * graph_rect.width();
-            let y = graph_rect.bottom() - lut[i] as f32 / 255.0 * graph_rect.height();
-            curve_line.push(egui::pos2(x, y));
-        }
-        // 逐段绘制曲线
-        for pair in curve_line.windows(2) {
-            painter.line_segment([pair[0], pair[1]], egui::Stroke::new(1.5, curve_color));
-        }
-
-        // 绘制控制点
-        let point_radius = 4.0;
-        let pts = &curve_points[ch];
-        for (i, &(px, py, _)) in pts.iter().enumerate() {
-            let x = graph_rect.left() + px as f32 / 255.0 * graph_rect.width();
-            let y = graph_rect.bottom() - py as f32 / 255.0 * graph_rect.height();
-            let is_dragging = *curve_dragging == Some(i);
-            let fill = if is_dragging { egui::Color32::WHITE } else { curve_color };
-            painter.circle_filled(egui::pos2(x, y), point_radius, fill);
-            painter.circle_stroke(
-                egui::pos2(x, y), point_radius,
-                egui::Stroke::new(1.0, egui::Color32::from_gray(180)),
-            );
-        }
-
-        // ── 交互：拖拽控制点 / 添加 / 删除 ──
-        let to_curve = |pos: egui::Pos2| -> (i64, i64) {
-            let x = ((pos.x - graph_rect.left()) / graph_rect.width() * 255.0)
-                .round().clamp(0.0, 255.0) as i64;
-            let y = ((graph_rect.bottom() - pos.y) / graph_rect.height() * 255.0)
-                .round().clamp(0.0, 255.0) as i64;
-            (x, y)
-        };
-
-        let hit_radius = 10.0;
-        let find_closest_point = |pos: egui::Pos2, pts: &[(i64, i64, i64)]| -> Option<usize> {
-            let mut best_idx = None;
-            let mut best_dist = f32::MAX;
-            for (i, &(px, py, _)) in pts.iter().enumerate() {
-                let x = graph_rect.left() + px as f32 / 255.0 * graph_rect.width();
-                let y = graph_rect.bottom() - py as f32 / 255.0 * graph_rect.height();
-                let dist = pos.distance(egui::pos2(x, y));
-                if dist < hit_radius && dist < best_dist {
-                    best_dist = dist;
-                    best_idx = Some(i);
-                }
-            }
-            best_idx
-        };
-
-        // 右键或双击删除控制点
-        if response.double_clicked() || response.secondary_clicked() {
-            if let Some(pos) = response.interact_pointer_pos() {
-                let pts_len = curve_points[ch].len();
-                if pts_len >= 3 {
-                    if let Some(idx) = find_closest_point(pos, &curve_points[ch]) {
-                        // 不允许删除头尾端点
-                        if idx > 0 && idx < pts_len - 1 {
-                            curve_points[ch].remove(idx);
-                            *curve_dragging = None;
-                            changed = true;
-                        }
-                    }
-                }
-            }
-        }
-
-        // 开始拖拽
-        if response.drag_started() {
-            if let Some(pos) = response.interact_pointer_pos() {
-                *curve_dragging = find_closest_point(pos, &curve_points[ch]);
-
-                // 如果没有命中已有点，在曲线上添加新控制点
-                if curve_dragging.is_none() && graph_rect.contains(pos) {
-                    let (cx, cy) = to_curve(pos);
-                    // 按 x 坐标插入，保持排序
-                    let insert_pos = curve_points[ch]
-                        .iter()
-                        .position(|&(x, _, _)| x > cx)
-                        .unwrap_or(curve_points[ch].len());
-                    curve_points[ch].insert(insert_pos, (cx, cy, 0));
-                    *curve_dragging = Some(insert_pos);
-                    changed = true;
-                }
-            }
-        }
-
-        // 拖拽中
-        if response.dragged() {
-            if let Some(drag_idx) = *curve_dragging {
-                let pts_len = curve_points[ch].len();
-                if drag_idx < pts_len {
-                    if let Some(pos) = response.interact_pointer_pos() {
-                        let (mut cx, cy) = to_curve(pos);
-
-                        // 限制拖拽范围：不能越过相邻控制点
-                        // 起点和终点仅锁定 x 坐标，y 坐标可自由调整
-                        if drag_idx == 0 {
-                            cx = 0; // 起点 x 固定为 0
-                        } else if drag_idx == pts_len - 1 {
-                            cx = 255; // 终点 x 固定为 255
-                        } else if drag_idx > 0 && drag_idx + 1 < pts_len {
-                            let x_min = curve_points[ch][drag_idx - 1].0 + 1;
-                            let x_max = curve_points[ch][drag_idx + 1].0 - 1;
-                            cx = cx.clamp(x_min, x_max);
-                        }
-
-                        curve_points[ch][drag_idx] = (cx, cy, 0);
-                        changed = true;
-                    }
-                } else {
-                    // Stale drag index — clear it
-                    *curve_dragging = None;
-                }
-            }
-        }
-
-        // 结束拖拽
-        if response.drag_stopped() {
-            *curve_dragging = None;
-        }
-
-        changed
-    }
-
-    /// 仅渲染直方图条形图（无色阶控制），用于处理后直方图的只读显示。
-    fn render_histogram_bars(
-        ui: &mut egui::Ui,
-        hist: Option<&[u32; 256]>,
-        bar_color: egui::Color32,
-        hist_scale: config::HistogramScale,
-    ) {
-        let avail_w = ui.available_width();
-        let hist_h = 40.0_f32;
-        let (hist_rect, _) = ui.allocate_exact_size(egui::vec2(avail_w, hist_h), egui::Sense::hover());
-        let painter = ui.painter_at(hist_rect);
-        painter.rect_filled(hist_rect, 2.0, egui::Color32::from_gray(18));
-
-        if let Some(h_arr) = hist {
-            let max_v = h_arr.iter().copied().max().unwrap_or(1).max(1) as f32;
-            let w = hist_rect.width();
-            let bar_w = (w / 256.0).max(1.0);
-            for i in 0..256 {
-                let count = h_arr[i] as f32;
-                if count < 0.5 { continue; }
-                let bar_h = (hist_scale.map(count, max_v) * hist_h).ceil().min(hist_h);
-                let x = hist_rect.left() + i as f32 / 255.0 * w;
-                painter.rect_filled(
-                    egui::Rect::from_min_size(
-                        egui::pos2(x, hist_rect.bottom() - bar_h),
-                        egui::vec2(bar_w, bar_h),
-                    ),
-                    0.0,
-                    bar_color,
-                );
-            }
-        }
-    }
-
-    /// RGB 三色叠加直方图：R/G/B 三通道半透明叠加在同一区域
-    fn render_histogram_rgb_overlay(
-        ui: &mut egui::Ui,
-        hist: &[[u32; 256]; 4],
-        hist_scale: config::HistogramScale,
-    ) {
-        let avail_w = ui.available_width();
-        let hist_h = 60.0_f32;
-        let (hist_rect, _) = ui.allocate_exact_size(egui::vec2(avail_w, hist_h), egui::Sense::hover());
-        let painter = ui.painter_at(hist_rect);
-        painter.rect_filled(hist_rect, 2.0, egui::Color32::from_gray(18));
-
-        // 全局最大值（三通道共用）
-        let max_v = hist[0].iter().chain(hist[1].iter()).chain(hist[2].iter())
-            .copied().max().unwrap_or(1).max(1) as f32;
-        let w = hist_rect.width();
-        let bar_w = (w / 256.0).max(1.0);
-
-        let colors = [
-            egui::Color32::from_rgba_premultiplied(200, 50, 50, 140),   // R
-            egui::Color32::from_rgba_premultiplied(50, 180, 50, 140),   // G
-            egui::Color32::from_rgba_premultiplied(60, 100, 220, 140),  // B
-        ];
-
-        // 先画值最大的通道（在后面），后画小的（在前面），实现正确叠加
-        for i in 0..256 {
-            let x = hist_rect.left() + i as f32 / 255.0 * w;
-            let mut bars: [(f32, usize); 3] = [
-                (hist_scale.map(hist[0][i] as f32, max_v) * hist_h, 0),
-                (hist_scale.map(hist[1][i] as f32, max_v) * hist_h, 1),
-                (hist_scale.map(hist[2][i] as f32, max_v) * hist_h, 2),
-            ];
-            bars.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-            for (bar_h, ch) in bars {
-                if bar_h < 0.5 { continue; }
-                let bh = bar_h.ceil().min(hist_h);
-                painter.rect_filled(
-                    egui::Rect::from_min_size(
-                        egui::pos2(x, hist_rect.bottom() - bh),
-                        egui::vec2(bar_w, bh),
-                    ),
-                    0.0,
-                    colors[ch],
-                );
-            }
-        }
-    }
-
-    /// 渲染手动色彩调整面板：四通道色阶 + 曝光/对比度/高光/阴影/饱和度/色彩平衡滑块
-    pub(super) fn render_color_adjust_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let s = self.s();
-
-        if self.detail.is_none() {
-            ui.label(s.select_image);
-            return;
-        }
-
-        let mut rebuild = false;
-
-        let adjust_heading = s.adjust_heading;
-        let reset_adjust = s.reset_adjust;
-        let exposure_str = s.exposure;
-        let brightness_str = s.brightness;
-        let lightness_str = s.lightness;
-        let midtone_str = s.midtone_adj;
-        let contrast_str = s.contrast;
-        let highlights_str = s.highlights;
-        let shadows_str = s.shadows;
-        let saturation_str = s.saturation_label;
-        let color_balance_str = s.color_balance;
-        let hist_rgb = s.hist_rgb;
-        let hist_r = s.hist_r;
-        let hist_g = s.hist_g;
-        let hist_b = s.hist_b;
-
-        // ── Header + reset (not scrollable) ────────────────────────────
-        ui.heading(adjust_heading);
-        ui.add_space(4.0);
-
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(reset_adjust).clicked() {
-                    // 重置到色彩方案加载后的基线状态（包括曲线控制点）
-                    // 并删除 sidecar 文件（"恢复为 preset 纯净态"）
-                    self.manual_adjust = self.baseline_adjust.clone();
-                    self.levels_processed = self.baseline_levels_processed.clone();
-                    self.levels_raw = self.baseline_levels_raw.clone();
-                    self.curve_points = self.baseline_curve_points.clone();
-                    self.curve_channel = 0;
-                    self.curve_dragging = None;
-                    if let Some(d) = self.detail.as_ref() {
-                        if let Err(e) = sidecar::delete(&d.path) {
-                            log::error!("Failed to delete sidecar: {}", e);
-                        } else {
-                            log::info!("Reset: deleted sidecar for {}", d.path.display());
-                        }
-                    }
-                    rebuild = true;
-                }
-            });
-        });
-
-        ui.add_space(4.0);
-
-        // ── 胶片类型选择 ────────────────────────────────────────────────
-        {
-            let film_type_label = match self.manual_adjust.film_type {
-                0 => s.film_type_positive,
-                1 => s.film_type_negative,
-                2 => s.film_type_bw_negative,
-                _ => "?",
-            };
-            ui.horizontal(|ui| {
-                ui.label(s.film_type_label);
-                egui::ComboBox::from_id_salt("film_type_combo")
-                    .selected_text(film_type_label)
-                    .width(ui.available_width() - 16.0)
-                    .show_ui(ui, |ui| {
-                        for (val, label) in [
-                            (0i64, s.film_type_positive),
-                            (1, s.film_type_negative),
-                            (2, s.film_type_bw_negative),
-                        ] {
-                            if ui.selectable_value(&mut self.manual_adjust.film_type, val, label).clicked() {
-                                // 胶片类型变更需要重新处理整个管线
-                                self.reprocess_with_film_type(ctx);
-                                rebuild = false; // reprocess 已经重建纹理
-                            }
-                        }
-                    });
-            });
-        }
-
-        ui.add_space(4.0);
-
-        // 数据源变更后重算原始直方图
-        if self.histogram_needs_update {
-            self.compute_histogram();
-        }
-
-        // 读取原始直方图数据
-        let hist_raw_data: Option<[[u32; 256]; 4]> = self.histogram_raw.as_deref().copied();
-
-        // 从 65536-bin 直方图预计算各通道精确黑白点
-        let clip_pct = (
-            self.app_config.auto_levels_black_pct,
-            self.app_config.auto_levels_white_pct,
-        );
-        let hist_ch_order = [3usize, 0, 1, 2];
-        let auto_bw: [Option<(f32, f32)>; 4] = if let Some(ref h16) = self.histogram_raw_16 {
-            std::array::from_fn(|i| {
-                if hist_ch_order[i] == 3 {
-                    // RGB master: 从 R/G/B 三通道取 min(shadow) / max(highlight)
-                    let (b0, w0) = Self::auto_percentile_levels(&h16[0], clip_pct.0, clip_pct.1);
-                    let (b1, w1) = Self::auto_percentile_levels(&h16[1], clip_pct.0, clip_pct.1);
-                    let (b2, w2) = Self::auto_percentile_levels(&h16[2], clip_pct.0, clip_pct.1);
-                    Some((b0.min(b1).min(b2), w0.max(w1).max(w2)))
-                } else {
-                    Some(Self::auto_percentile_levels(&h16[hist_ch_order[i]], clip_pct.0, clip_pct.1))
-                }
-            })
-        } else {
-            [None; 4]
-        };
-
-        ui.add_space(2.0);
-
-        // ── 整个调整区域放入可滚动容器 ──
-        egui::ScrollArea::vertical().id_salt("adjust_scroll").show(ui, |ui| {
-
-        // ── 原始直方图色阶（可调整） ──
-        if ui.checkbox(&mut self.manual_adjust.apply_levels, s.histogram_levels).changed() {
-            rebuild = true;
-        }
-        // ── 胶片曲线开关 ──
-        if ui.checkbox(&mut self.manual_adjust.apply_film_curve, s.film_curve).changed() {
-            rebuild = true;
-        }
-
-        let sections: [(&str, usize, egui::Color32); 4] = [
-            (hist_rgb, 3usize, egui::Color32::from_gray(160)),
-            (hist_r,   0usize, egui::Color32::from_rgb(200, 50, 50)),
-            (hist_g,   1usize, egui::Color32::from_rgb(50, 180, 50)),
-            (hist_b,   2usize, egui::Color32::from_rgb(60, 100, 220)),
-        ];
-        let levels_idx = [0usize, 1usize, 2usize, 3usize];
-
-        // 保存当前值用于检测联动变化
-        let prev_black = self.manual_adjust.levels_black;
-        let prev_white = self.manual_adjust.levels_white;
-
-        for (section_pos, (title, hist_ch, bar_color)) in sections.iter().enumerate() {
-            let lvl_idx = levels_idx[section_pos];
-            let hist = hist_raw_data.as_ref().map(|hd| &hd[*hist_ch]);
-            let section_id = ui.id().with(section_pos);
-            // RGB 通道默认展开，其余默认折叠
-            let default_open = section_pos == 0;
-            egui::CollapsingHeader::new(egui::RichText::new(*title).small().strong())
-                .id_salt(format!("levels_{}", section_pos))
-                .default_open(default_open)
-                .show(ui, |ui| {
-                    if Self::render_levels_section(
-                        ui,
-                        section_id,
-                        title,
-                        hist,
-                        *bar_color,
-                        auto_bw[section_pos],
-                        &mut self.manual_adjust.levels_black[lvl_idx],
-                        &mut self.manual_adjust.levels_gamma[lvl_idx],
-                        &mut self.manual_adjust.levels_white[lvl_idx],
-                        config::HistogramScale::from_str(&self.app_config.histogram_scale),
-                        section_pos == 0, // is_master: 第一个 section 是 RGB Master
-                    ) {
-                        rebuild = true;
-                    }
-                });
-        }
-
-        // ── FlexColor 式联动：Master ↔ R/G/B shadow/highlight ──
-        if rebuild {
-            let b = &mut self.manual_adjust.levels_black;
-            let w = &mut self.manual_adjust.levels_white;
-
-            // Master (索引 0) 发生变化 → 同步偏移 R(1)/G(2)/B(3)
-            let db = b[0] - prev_black[0];
-            let dw = w[0] - prev_white[0];
-            if db.abs() > 0.001 {
-                for ch in 1..=3 {
-                    b[ch] = (b[ch] + db).clamp(0.0, w[ch] - 0.1);
-                }
-            }
-            if dw.abs() > 0.001 {
-                for ch in 1..=3 {
-                    w[ch] = (w[ch] + dw).clamp(b[ch] + 0.1, 255.0);
-                }
-            }
-
-            // R/G/B 发生变化 → Master 更新为 min(shadow) / max(highlight)
-            let any_ch_black_changed = (1..=3).any(|ch| (b[ch] - prev_black[ch]).abs() > 0.001);
-            let any_ch_white_changed = (1..=3).any(|ch| (w[ch] - prev_white[ch]).abs() > 0.001);
-            if any_ch_black_changed && db.abs() < 0.001 {
-                b[0] = b[1].min(b[2]).min(b[3]);
-            }
-            if any_ch_white_changed && dw.abs() < 0.001 {
-                w[0] = w[1].max(w[2]).max(w[3]);
-            }
-        }
-
-        // ── 输出色阶 (DotColor) ──
-        ui.add_space(2.0);
-        egui::CollapsingHeader::new(egui::RichText::new(s.output_levels).small().strong())
-            .id_salt("output_levels")
-            .default_open(true)
-            .show(ui, |ui| {
-                let avail_w = ui.available_width();
-                // 渐变条：从 output_shadow 到 output_highlight
-                let track_h = 18.0_f32;
-                let (track_rect, _) = ui.allocate_exact_size(egui::vec2(avail_w, track_h), egui::Sense::hover());
-                let painter = ui.painter_at(track_rect);
-                let steps = 64u32;
-                let step_w = track_rect.width() / steps as f32;
-                let os = self.manual_adjust.output_shadow[0];
-                let oh = self.manual_adjust.output_highlight[0];
-                for i in 0..steps {
-                    let t = i as f32 / (steps - 1) as f32;
-                    let gray = (os + t * (oh - os)).clamp(0.0, 255.0) as u8;
-                    painter.rect_filled(
-                        egui::Rect::from_min_size(
-                            egui::pos2(track_rect.left() + i as f32 * step_w, track_rect.top()),
-                            egui::vec2(step_w + 0.5, track_h),
-                        ),
-                        0.0,
-                        egui::Color32::from_gray(gray),
-                    );
-                }
-
-                ui.columns(2, |cols| {
-                    cols[0].horizontal(|ui| {
-                        ui.label(egui::RichText::new(s.output_shadow).small());
-                        if ui.add(
-                            egui::DragValue::new(&mut self.manual_adjust.output_shadow[0])
-                                .range(0.0..=255.0).max_decimals(0).speed(0.5),
-                        ).changed() {
-                            // Master 变更同步到各通道
-                            let v = self.manual_adjust.output_shadow[0];
-                            for i in 1..4 { self.manual_adjust.output_shadow[i] = self.manual_adjust.output_shadow[i].max(v); }
-                            rebuild = true;
-                        }
-                    });
-                    cols[1].horizontal(|ui| {
-                        ui.label(egui::RichText::new(s.output_highlight).small());
-                        if ui.add(
-                            egui::DragValue::new(&mut self.manual_adjust.output_highlight[0])
-                                .range(0.0..=255.0).max_decimals(0).speed(0.5),
-                        ).changed() {
-                            let v = self.manual_adjust.output_highlight[0];
-                            for i in 1..4 { self.manual_adjust.output_highlight[i] = self.manual_adjust.output_highlight[i].min(v); }
-                            rebuild = true;
-                        }
-                    });
-                });
-            });
-
-        ui.separator();
-        ui.add_space(2.0);
-
-        // ── 处理后直方图（仅显示，不可调整） ──
-        let hist_proc_data: Option<[[u32; 256]; 4]> = self.histogram_processed.as_deref().copied();
-        let hist_scale = config::HistogramScale::from_str(&self.app_config.histogram_scale);
-        egui::CollapsingHeader::new(egui::RichText::new(s.histogram_output).small().strong())
-            .default_open(false)
-            .show(ui, |ui| {
-                if let Some(hd) = hist_proc_data.as_ref() {
-                    Self::render_histogram_rgb_overlay(ui, hd, hist_scale);
-                }
-            });
-
-        ui.separator();
-        ui.add_space(4.0);
-
-        // ── Basic adjustment sliders ───────────────────────
-        {
-            // 渐变曲线开关（直方图始终显示原始数据，不随曲线变化）
-            if ui.checkbox(&mut self.manual_adjust.apply_curves, s.gradation_curves).changed() {
-                rebuild = true;
-            }
-
-            // 曲线编辑器（仅当曲线开启时显示）
-            if self.manual_adjust.apply_curves {
-                if Self::render_curve_editor(
-                    ui,
-                    &mut self.curve_points,
-                    &mut self.curve_channel,
-                    &mut self.curve_dragging,
-                    s.curve_reset,
-                ) {
-                    rebuild = true;
-                }
-            }
-            ui.add_space(4.0);
-
-            let adj = &mut self.manual_adjust;
-
-            // 曝光
-            ui.horizontal(|ui| {
-                if ui.checkbox(&mut adj.apply_exposure, "").changed() { rebuild = true; }
-                ui.label(exposure_str);
-            });
-            if ui.add(egui::Slider::new(&mut adj.exposure, -3.0..=3.0).step_by(0.05).text("stops")).changed() {
-                rebuild = true;
-            }
-
-            // 亮度
-            ui.horizontal(|ui| {
-                if ui.checkbox(&mut adj.apply_brightness, "").changed() { rebuild = true; }
-                ui.label(brightness_str);
-            });
-            if ui.add(egui::Slider::new(&mut adj.brightness, -100.0..=100.0).text("")).changed() {
-                rebuild = true;
-            }
-
-            // 阴影深度
-            ui.horizontal(|ui| {
-                if ui.checkbox(&mut adj.apply_shadow_depth, "").changed() { rebuild = true; }
-                ui.label(lightness_str);
-            });
-            if ui.add(egui::Slider::new(&mut adj.lightness, -100.0..=100.0).text("")).changed() {
-                rebuild = true;
-            }
-
-            // 中间调
-            ui.horizontal(|ui| {
-                if ui.checkbox(&mut adj.apply_midtone, "").changed() { rebuild = true; }
-                ui.label(midtone_str);
-            });
-            if ui.add(egui::Slider::new(&mut adj.midtone, 0.1..=4.0).step_by(0.01).text("")).changed() {
-                rebuild = true;
-            }
-
-            // 对比度
-            ui.horizontal(|ui| {
-                if ui.checkbox(&mut adj.apply_contrast, "").changed() { rebuild = true; }
-                ui.label(contrast_str);
-            });
-            if ui.add(egui::Slider::new(&mut adj.contrast, -100.0..=100.0).text("")).changed() {
-                rebuild = true;
-            }
-
-            // 高光
-            ui.horizontal(|ui| {
-                if ui.checkbox(&mut adj.apply_highlights, "").changed() { rebuild = true; }
-                ui.label(highlights_str);
-            });
-            if ui.add(egui::Slider::new(&mut adj.highlights, -100.0..=100.0).text("")).changed() {
-                rebuild = true;
-            }
-
-            // 阴影
-            ui.horizontal(|ui| {
-                if ui.checkbox(&mut adj.apply_shadows, "").changed() { rebuild = true; }
-                ui.label(shadows_str);
-            });
-            if ui.add(egui::Slider::new(&mut adj.shadows, -100.0..=100.0).text("")).changed() {
-                rebuild = true;
-            }
-
-            // 饱和度
-            ui.horizontal(|ui| {
-                if ui.checkbox(&mut adj.apply_saturation, "").changed() { rebuild = true; }
-                ui.label(saturation_str);
-            });
-            if ui.add(egui::Slider::new(&mut adj.saturation, -100.0..=100.0).text("")).changed() {
-                rebuild = true;
-            }
-
-            ui.add_space(8.0);
-
-            // 色温/色调
-            ui.horizontal(|ui| {
-                if ui.checkbox(&mut adj.apply_color_temp, "").changed() { rebuild = true; }
-                ui.label(egui::RichText::new(s.color_temp).strong());
-            });
-            if ui.add(egui::Slider::new(&mut adj.color_temperature, -100.0..=100.0).text("")).changed() {
-                rebuild = true;
-            }
-            ui.label(s.tint);
-            if ui.add(egui::Slider::new(&mut adj.tint, -100.0..=100.0).text("")).changed() {
-                rebuild = true;
-            }
-
-            ui.add_space(8.0);
-
-            // 色彩平衡
-            ui.horizontal(|ui| {
-                if ui.checkbox(&mut adj.apply_color_balance, "").changed() { rebuild = true; }
-                ui.label(egui::RichText::new(color_balance_str).strong());
-            });
-
-            ui.label("R");
-            if ui.add(egui::Slider::new(&mut adj.r_shift, -100.0..=100.0).text("")).changed() {
-                rebuild = true;
-            }
-
-            ui.label("G");
-            if ui.add(egui::Slider::new(&mut adj.g_shift, -100.0..=100.0).text("")).changed() {
-                rebuild = true;
-            }
-
-            ui.label("B");
-            if ui.add(egui::Slider::new(&mut adj.b_shift, -100.0..=100.0).text("")).changed() {
-                rebuild = true;
-            }
-
-            ui.add_space(8.0);
-
-            // 色彩校正矩阵
-            let cc_labels = ["R", "G", "B", "C", "M", "Y"];
-            ui.horizontal(|ui| {
-                if ui.checkbox(&mut adj.apply_color_corr, "").changed() { rebuild = true; }
-                ui.label(egui::RichText::new(s.apply_cc).strong());
-            });
-            egui::Grid::new("cc_matrix_grid")
-                .striped(true)
-                .num_columns(7)
-                .show(ui, |ui| {
-                    // header row
-                    ui.label("");
-                    for label in &cc_labels {
-                        ui.label(egui::RichText::new(*label).small().strong());
-                    }
-                    ui.end_row();
-                    for row in 0..6 {
-                        ui.label(egui::RichText::new(cc_labels[row]).small().strong());
-                        for col in 0..6 {
-                            let idx = row * 6 + col;
-                            let mut val = adj.color_corr[idx] as i32;
-                            if ui.add(egui::DragValue::new(&mut val).range(-100..=100).speed(1)).changed() {
-                                adj.color_corr[idx] = val as i64;
-                                rebuild = true;
-                            }
-                        }
-                        ui.end_row();
-                    }
-                });
-
-            // ── USM 锐化 / 除尘 / 降噪 / 镜头校正 / 阴影增强 ──
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(4.0);
-            egui::CollapsingHeader::new(egui::RichText::new(s.sharpening_usm).strong())
-                .default_open(false)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.checkbox(&mut adj.apply_usm, "").changed() { rebuild = true; }
-                        ui.label(s.enabled);
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(s.amount);
-                        let mut val = adj.usm_amount as i32;
-                        if ui.add(egui::Slider::new(&mut val, 0..=500).text("")).changed() {
-                            adj.usm_amount = val as i64;
-                            rebuild = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(s.radius);
-                        let mut val = adj.usm_radius as i32;
-                        if ui.add(egui::Slider::new(&mut val, 1..=20).text("")).changed() {
-                            adj.usm_radius = val as i64;
-                            rebuild = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(s.dark_limit);
-                        let mut val = adj.usm_dark_limit as i32;
-                        if ui.add(egui::Slider::new(&mut val, 0..=255).text("")).changed() {
-                            adj.usm_dark_limit = val as i64;
-                            rebuild = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(s.noise_limit);
-                        let mut val = adj.usm_noise_limit as i32;
-                        if ui.add(egui::Slider::new(&mut val, 0..=255).text("")).changed() {
-                            adj.usm_noise_limit = val as i64;
-                            rebuild = true;
-                        }
-                    });
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new("⚠ USM sharpening not yet implemented")
-                            .small()
-                            .color(ui.visuals().warn_fg_color),
-                    );
-                });
-
-            ui.add_space(4.0);
-            egui::CollapsingHeader::new(egui::RichText::new(s.dust_removal).strong())
-                .default_open(false)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.checkbox(&mut adj.apply_dust, "").changed() { rebuild = true; }
-                        ui.label(s.enabled);
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(s.dust_level);
-                        let mut val = adj.dust_level as i32;
-                        if ui.add(egui::Slider::new(&mut val, 0..=100).text("")).changed() {
-                            adj.dust_level = val as i64;
-                            rebuild = true;
-                        }
-                    });
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new("⚠ Dust removal not yet implemented")
-                            .small()
-                            .color(ui.visuals().warn_fg_color),
-                    );
-                });
-
-            ui.add_space(4.0);
-            egui::CollapsingHeader::new(egui::RichText::new(s.noise_filter).strong())
-                .default_open(false)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.checkbox(&mut adj.apply_cn_filter, "").changed() { rebuild = true; }
-                        ui.label(s.enabled);
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(s.noise_radius);
-                        let mut val = adj.color_noise_radius as i32;
-                        if ui.add(egui::Slider::new(&mut val, 0..=20).text("")).changed() {
-                            adj.color_noise_radius = val as i64;
-                            rebuild = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(s.noise_bias);
-                        let mut val = adj.noise_filter_bias as i32;
-                        if ui.add(egui::Slider::new(&mut val, -100..=100).text("")).changed() {
-                            adj.noise_filter_bias = val as i64;
-                            rebuild = true;
-                        }
-                    });
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new("⚠ Noise filter not yet implemented")
-                            .small()
-                            .color(ui.visuals().warn_fg_color),
-                    );
-                });
-
-            ui.add_space(4.0);
-            egui::CollapsingHeader::new(egui::RichText::new(s.lens_correction).strong())
-                .default_open(false)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(s.lens_correction);
-                        let mut val = adj.lens_correction as i32;
-                        if ui.add(egui::Slider::new(&mut val, 0..=100).text("")).changed() {
-                            adj.lens_correction = val as i64;
-                            rebuild = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(s.vignette_amount);
-                        let mut val = adj.vignette_amount as i32;
-                        if ui.add(egui::Slider::new(&mut val, 0..=100).text("")).changed() {
-                            adj.vignette_amount = val as i64;
-                            rebuild = true;
-                        }
-                    });
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new("⚠ Lens/vignette correction not yet implemented")
-                            .small()
-                            .color(ui.visuals().warn_fg_color),
-                    );
-                });
-
-            ui.add_space(4.0);
-            egui::CollapsingHeader::new(egui::RichText::new(s.enhanced_shadow).strong())
-                .default_open(false)
-                .show(ui, |ui| {
-                    if ui.checkbox(&mut adj.enhanced_shadow, s.enhanced_shadow).changed() { rebuild = true; }
-                    if ui.checkbox(&mut adj.remove_cast_highlight, s.rm_cast_highlight).changed() { rebuild = true; }
-                    if ui.checkbox(&mut adj.remove_cast_shadow, s.rm_cast_shadow).changed() { rebuild = true; }
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new("⚠ Shadow/cast processing not yet implemented")
-                            .small()
-                            .color(ui.visuals().warn_fg_color),
-                    );
-                });
-        }
-
-        }); // ScrollArea
-
-        if rebuild {
-            self.rebuild_texture_from_base(ctx);
-            self.save_sidecar();
-        }
+        (b.min(254.9), w.max(b + 0.1).min(255.0))
     }
 
     // ── 设置 ─────────────────────────────────────────────────────────
@@ -2840,13 +1332,11 @@ impl FffViewerApp {
     /// 渲染应用设置面板：GPU 加速、渲染线程数、界面语言
     pub(super) fn render_settings_panel(&mut self, ui: &mut egui::Ui) {
         let s = self.s();
-        ui.heading(s.settings_heading);
+        ui.heading(super::studio::Labels(self.language).t("偏好设置", "Preferences"));
         ui.separator();
         ui.add_space(8.0);
 
         // ── GPU Acceleration ──
-        ui.strong(s.gpu_acceleration);
-        ui.add_space(2.0);
         let old_gpu = self.app_config.gpu_enabled;
         ui.checkbox(&mut self.app_config.gpu_enabled, s.gpu_acceleration);
 
@@ -2994,7 +1484,7 @@ impl FffViewerApp {
 
         // Data directory info
         ui.label(
-            egui::RichText::new(format!("📁 {}", config::app_data_dir().display()))
+            egui::RichText::new(config::app_data_dir().display().to_string())
                 .small()
                 .color(ui.visuals().weak_text_color()),
         );

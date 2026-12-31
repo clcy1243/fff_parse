@@ -135,6 +135,12 @@ pub struct SidecarAdjustOverrides {
     pub usm_col_factor: Option<[i64; 3]>,
 
     pub apply_dust: Option<bool>,
+    pub flex_mode: Option<i64>,
+    pub flex_threshold: Option<i64>,
+    pub flex_convert: Option<bool>,
+    pub flex_embed: Option<bool>,
+    pub black_end: Option<i64>,
+    pub white_end: Option<i64>,
     pub dust_level: Option<i64>,
 
     pub apply_cn_filter: Option<bool>,
@@ -209,6 +215,12 @@ impl SidecarAdjustOverrides {
                 None
             },
             apply_dust: diff!(apply_dust),
+            flex_mode: diff!(flex_mode),
+            flex_threshold: diff!(flex_threshold),
+            flex_convert: diff!(flex_convert),
+            flex_embed: diff!(flex_embed),
+            black_end: diff!(black_end),
+            white_end: diff!(white_end),
             dust_level: diff!(dust_level),
             apply_cn_filter: diff!(apply_cn_filter),
             color_noise_radius: diff!(color_noise_radius),
@@ -273,6 +285,12 @@ impl SidecarAdjustOverrides {
             target.usm_col_factor = cf;
         }
         apply!(apply_dust);
+        apply!(flex_mode);
+        apply!(flex_threshold);
+        apply!(flex_convert);
+        apply!(flex_embed);
+        apply!(black_end);
+        apply!(white_end);
         apply!(dust_level);
         apply!(apply_cn_filter);
         apply!(color_noise_radius);
@@ -306,6 +324,12 @@ impl SidecarAdjustOverrides {
         || self.apply_usm.is_some() || self.usm_amount.is_some() || self.usm_radius.is_some()
         || self.usm_dark_limit.is_some() || self.usm_noise_limit.is_some()
         || self.usm_col_factor.is_some()
+        || self.flex_mode.is_some()
+        || self.flex_threshold.is_some()
+        || self.flex_convert.is_some()
+        || self.flex_embed.is_some()
+        || self.black_end.is_some()
+        || self.white_end.is_some()
         || self.apply_dust.is_some() || self.dust_level.is_some()
         || self.apply_cn_filter.is_some() || self.color_noise_radius.is_some()
         || self.noise_filter_bias.is_some()
@@ -463,6 +487,12 @@ fn to_xml(c: &SidecarConfig) -> String {
             let _ = writeln!(s, "    <adj_usm_col_factor>{},{},{}</adj_usm_col_factor>", v[0], v[1], v[2]);
         }
         w!(apply_dust, "adj_apply_dust");
+        w!(flex_mode, "adj_flex_mode");
+        w!(flex_threshold, "adj_flex_threshold");
+        w!(flex_convert, "adj_flex_convert");
+        w!(flex_embed, "adj_flex_embed");
+        w!(black_end, "adj_black_end");
+        w!(white_end, "adj_white_end");
         w!(dust_level, "adj_dust_level");
         w!(apply_cn_filter, "adj_apply_cn_filter");
         w!(color_noise_radius, "adj_color_noise_radius");
@@ -671,6 +701,12 @@ fn parse_xml(xml: &str) -> Option<SidecarConfig> {
         if vals.len() == 3 { a.usm_col_factor = Some([vals[0], vals[1], vals[2]]); }
     }
     r_bool!(apply_dust, "adj_apply_dust");
+    r_i64!(flex_mode, "adj_flex_mode");
+    r_i64!(flex_threshold, "adj_flex_threshold");
+    r_bool!(flex_convert, "adj_flex_convert");
+    r_bool!(flex_embed, "adj_flex_embed");
+    r_i64!(black_end, "adj_black_end");
+    r_i64!(white_end, "adj_white_end");
     r_i64!(dust_level, "adj_dust_level");
     r_bool!(apply_cn_filter, "adj_apply_cn_filter");
     r_i64!(color_noise_radius, "adj_color_noise_radius");
@@ -846,6 +882,28 @@ mod tests {
         assert_eq!(parsed.adjust.contrast, Some(30.0));
         assert_eq!(parsed.adjust.saturation, Some(10.0));
         assert!(parsed.adjust.brightness.is_none());
+    }
+
+    #[test]
+    fn native_controls_roundtrip_as_deltas() {
+        let baseline = ManualAdjust::default();
+        let mut current = baseline.clone();
+        current.flex_mode = 3;
+        current.flex_convert = true;
+        current.flex_embed = true;
+        current.flex_threshold = 96;
+        current.black_end = 0;
+        current.white_end = 2;
+        current.color_corr[35] = -45;
+        current.levels_gamma[2] = 0.75;
+        let cfg = SidecarConfig {
+            adjust: SidecarAdjustOverrides::from_diff(&current, &baseline),
+            ..SidecarConfig::empty()
+        };
+        let parsed = parse_xml(&to_xml(&cfg)).unwrap();
+        let mut restored = baseline;
+        parsed.adjust.apply_to(&mut restored);
+        assert_eq!(restored, current);
     }
 
     #[test]

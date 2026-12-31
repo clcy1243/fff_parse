@@ -311,7 +311,7 @@ impl FffViewerApp {
     /// 渲染分割面板：画幅选择、区域列表、命名模式和导出按钮
     pub(super) fn render_split_panel(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
         let s = self.s();
-        ui.heading(s.split_export);
+        ui.strong(super::studio::Labels(self.language).t("分割导出", "Split export"));
         ui.separator();
 
         // Film format selector
@@ -382,7 +382,7 @@ impl FffViewerApp {
                 let color = REGION_COLORS[i % REGION_COLORS.len()];
                 let is_active = self.split_state.selected == Some(i);
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     // Color swatch
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
                     ui.painter().rect_filled(rect, 2.0, color);
@@ -455,10 +455,10 @@ impl FffViewerApp {
                         );
                     }
 
-                    if ui.small_button("📋").on_hover_text(s.copy_region).clicked() {
+                    if ui.small_button(super::studio::Labels(self.language).t("复制", "Copy")).on_hover_text(s.copy_region).clicked() {
                         copy_idx = Some(i);
                     }
-                    if ui.small_button("🗑").clicked() {
+                    if ui.small_button("×").clicked() {
                         remove_idx = Some(i);
                     }
                 });
@@ -915,7 +915,7 @@ pub(super) fn draw_split_overlays(
         let is_active = dragging_idx == Some(i);
         let line_alpha: u8 = if is_active { 255 } else { 110 };
         let white_alpha: u8 = if is_active { 255 } else { 120 };
-        let stroke_width = if is_selected { 1.5 } else { 1.0 };
+        let stroke_width: f32 = if is_selected { 1.5 } else { 1.0 };
 
         let edge = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), line_alpha);
         let white = egui::Color32::from_rgba_unmultiplied(255, 255, 255, white_alpha);
@@ -944,7 +944,7 @@ pub(super) fn draw_split_overlays(
             painter.rect_stroke(
                 handle_rect,
                 2.0,
-                egui::Stroke::new(1.0, white),
+                egui::Stroke::new(1.0_f32, white),
                 egui::StrokeKind::Outside,
             );
         }
@@ -958,13 +958,13 @@ pub(super) fn draw_split_overlays(
         );
         painter.line_segment(
             [top_center, rot_pos],
-            egui::Stroke::new(1.0, edge),
+            egui::Stroke::new(1.0_f32, edge),
         );
         painter.circle_filled(rot_pos, rot_handle_radius, edge);
         painter.circle_stroke(
             rot_pos,
             rot_handle_radius,
-            egui::Stroke::new(1.0, white),
+            egui::Stroke::new(1.0_f32, white),
         );
         // Rotation icon: small arc arrow
         painter.text(
@@ -1216,5 +1216,238 @@ fn export_viewer_fixtures() {
         let dst = out.join(src.file_name().unwrap()).with_extension("tif");
         FffViewerApp::export_impl(src, &dst, &pipeline, true, &mut Default::default())
             .expect("viewer TIFF export");
+    }
+}
+
+/// Use an independent, neutral RGB target. Exercise edits through the same
+/// texture upload and full-resolution TIFF writer as the desktop UI.
+/// No save_sidecar is called and the output directory must be new.
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "requires FFF_VIEWER_CHART and a new FFF_VIEWER_OUTPUT directory"]
+fn studio_adjustment_pixels() {
+    use std::{
+        path::PathBuf,
+        time::{Duration, Instant},
+    };
+    let src = PathBuf::from(std::env::var_os("FFF_VIEWER_CHART").unwrap());
+    let out = PathBuf::from(std::env::var_os("FFF_VIEWER_OUTPUT").unwrap());
+    assert!(src.is_absolute() && src.is_file() && out.is_absolute());
+    std::fs::create_dir(&out).unwrap();
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let mut app = FffViewerApp::new(&cc, Some(src.clone()), Default::default());
+    let until = Instant::now() + Duration::from_secs(90);
+    while app.detail.is_none() {
+        app.poll_background_results(&ctx);
+        assert!(app.error_msg.is_none() && Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let render = |app: &mut FffViewerApp, label: &str| {
+        app.rebuild_texture_from_base(&ctx);
+        let tex = app.detail.as_ref().unwrap().texture.as_ref().unwrap().id();
+        let frame = ctx.run(Default::default(), |_| {});
+        let (_, upload) = frame
+            .textures_delta
+            .set
+            .iter()
+            .rev()
+            .find(|(id, _)| *id == tex)
+            .unwrap();
+        let egui::ImageData::Color(rgb) = &upload.image else {
+            panic!("missing texture")
+        };
+        let dst = out.join(format!("{label}.tif"));
+        FffViewerApp::export_impl(
+            &src,
+            &dst,
+            &app.build_export_pipeline(),
+            true,
+            &mut Default::default(),
+        )
+        .unwrap();
+        (rgb.clone(), image::open(dst).unwrap().into_rgb16())
+    };
+    // Render the real workspace at the minimum and nominal viewport sizes.
+    // Switching tools alone must not modify the loaded document.
+    let initial = app.snapshot();
+    for size in [egui::vec2(900., 590.), egui::vec2(1400., 900.)] {
+        for lang in [
+            fff_viewer::i18n::Language::Chinese,
+            fff_viewer::i18n::Language::English,
+        ] {
+            app.language = lang;
+            for tool in 0..10 {
+                app.info_panel = match tool {
+                    4 => InfoPanel::ColorProfile,
+                    5 => InfoPanel::Split,
+                    6 => InfoPanel::Metadata,
+                    7 => InfoPanel::AllTags,
+                    8 => InfoPanel::EditHistory,
+                    9 => InfoPanel::Settings,
+                    _ => InfoPanel::ColorAdjust,
+                };
+                app.studio.edit.page = tool.min(3);
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                };
+                let frame = ctx.run(input, |ctx| app.render_studio(ctx));
+                assert!(!frame.shapes.is_empty());
+                assert!(app.snapshot() == initial, "passive change on page {tool}");
+            }
+        }
+    }
+    eprintln!("40 workspace frames rendered without changing settings");
+    let baseline = render(&mut app, "base");
+    for i in 0..=63 {
+        app.manual_adjust = app.baseline_adjust.clone();
+        app.curve_points = app.baseline_curve_points.clone();
+        let a = &mut app.manual_adjust;
+        let name = match i {
+            0..=6 => {
+                a.apply_curves = true;
+                app.curve_points[i] = vec![(0, 0, 1), (112, 176, 1), (255, 255, 1)];
+                format!("curve-{i}")
+            }
+            7 => {
+                a.apply_brightness = true;
+                a.brightness = 36.;
+                "brightness".into()
+            }
+            8 => {
+                a.apply_contrast = true;
+                a.contrast = 45.;
+                "contrast".into()
+            }
+            9 => {
+                a.apply_shadow_depth = true;
+                a.lightness = 38.;
+                "depth".into()
+            }
+            10 => {
+                a.exposure = 0.7;
+                "exposure".into()
+            }
+            11 => {
+                a.midtone = 1.5;
+                "midtone".into()
+            }
+            12 => {
+                a.highlights = 43.;
+                "highlights".into()
+            }
+            13 => {
+                a.shadows = 43.;
+                "shadows".into()
+            }
+            14 => {
+                a.apply_saturation = true;
+                a.saturation = 52.;
+                "saturation".into()
+            }
+            15 => {
+                a.color_temperature = 52.;
+                "temperature".into()
+            }
+            16 => {
+                a.tint = 46.;
+                "tint".into()
+            }
+            17 => {
+                a.r_shift = 25.;
+                a.b_shift = -18.;
+                "balance".into()
+            }
+            18 => {
+                a.apply_color_corr = true;
+                a.color_corr[8] = 43;
+                "mix".into()
+            }
+            19 => {
+                a.apply_levels = true;
+                a.levels_black[1] = 52.;
+                "black".into()
+            }
+            20 => {
+                a.apply_levels = true;
+                a.levels_white[3] = 184.;
+                "white".into()
+            }
+            21 => {
+                a.apply_levels = true;
+                a.levels_gamma[0] = 0.43;
+                "gamma".into()
+            }
+            22 => {
+                a.apply_levels = true;
+                a.levels_gamma[1] = 0.7;
+                "gray".into()
+            }
+            23 => {
+                a.apply_levels = true;
+                a.output_shadow[2] = 56.;
+                a.output_highlight[3] = 221.;
+                "output".into()
+            }
+            24 => {
+                a.apply_usm = true;
+                a.usm_radius = 18;
+                a.usm_amount = 210;
+                "usm".into()
+            }
+            25 => {
+                a.apply_dust = true;
+                a.dust_level = 93;
+                "dust".into()
+            }
+            26 => {
+                a.film_type = 1;
+                "negative".into()
+            }
+            27 => {
+                a.film_type = 2;
+                "monochrome".into()
+            }
+            _ => {
+                a.apply_color_corr = true;
+                a.color_corr[i - 28] = 42;
+                format!("selective-{}", i - 28)
+            }
+        };
+        let (screen, export) = render(&mut app, &name);
+        let preview_changes = screen
+            .pixels
+            .iter()
+            .zip(&baseline.0.pixels)
+            .filter(|(a, b)| a != b)
+            .count();
+        let export_changes = export
+            .pixels()
+            .zip(baseline.1.pixels())
+            .filter(|(a, b)| a != b)
+            .count();
+        eprintln!("{name}   preview={preview_changes}   export={export_changes}");
+        assert!(
+            preview_changes > 0 && export_changes > 0,
+            "{name} had no visible effect"
+        );
+    }
+    for mode in 0..=5 {
+        app.manual_adjust = app.baseline_adjust.clone();
+        app.curve_points = app.baseline_curve_points.clone();
+        app.manual_adjust.flex_mode = mode;
+        app.manual_adjust.flex_convert = false;
+        app.manual_adjust.flex_embed = false;
+        app.manual_adjust.flex_threshold = 87;
+        let pipeline = app.build_export_pipeline();
+        let corr = pipeline.correction.as_ref().unwrap();
+        assert_eq!(
+            (corr.mode, corr.threshold, corr.convert, corr.embed_profile),
+            (mode, 87, false, false)
+        );
+        let dst = out.join(format!("mode-{mode}.tif"));
+        FffViewerApp::export_impl(&src, &dst, &pipeline, true, &mut Default::default()).unwrap();
+        assert!(dst.metadata().unwrap().len() > 0);
     }
 }

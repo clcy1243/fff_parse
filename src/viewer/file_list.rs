@@ -1,52 +1,167 @@
-//! 文件列表与网格视图模块
-//!
-//! 实现文件过滤搜索栏和缩略图网格视图的渲染，
-//! 支持模糊搜索和双击进入放大镜模式。
-
-use super::types::*;
-
-use eframe::egui;
-
-use fff_viewer::i18n;
-
-// ─── 网格视图 ───────────────────────────────────────────────────────────────
+//! Virtualized contact sheet and filmstrip.
+use super::{studio::*, types::*};
+use eframe::egui::*;
 
 impl FffViewerApp {
-    /// 渲染文件过滤搜索栏，支持模糊匹配和清除按钮
-    pub(super) fn render_file_filter_bar(&mut self, ui: &mut egui::Ui) {
-        let s = i18n::strings(self.language);
-        ui.horizontal(|ui| {
-            // Stretch the search field to fill available space minus the clear button
-            let clear_width = 24.0;
-            let available = ui.available_width() - clear_width - ui.spacing().item_spacing.x * 2.0;
-            ui.add(
-                egui::TextEdit::singleline(&mut self.file_filter)
-                    .hint_text(s.file_filter_placeholder)
-                    .desired_width(available),
-            );
-            let clear_enabled = !self.file_filter.is_empty();
-            if ui
-                .add_enabled(
-                    clear_enabled,
-                    egui::Button::new(s.file_filter_clear).min_size(egui::vec2(clear_width, 0.0)),
-                )
-                .clicked()
-            {
-                self.file_filter.clear();
+    pub(super) fn library(&mut self, ui: &mut Ui, ctx: &Context) {
+        let l = Labels(self.language);
+        Frame::new().inner_margin(16).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(l.t("图库", "Library")).strong().size(20.));
+                ui.colored_label(
+                    MUTED,
+                    format!(
+                        "{} / {}",
+                        self.filtered_indices().len(),
+                        self.fff_files.len()
+                    ),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.available_width() > 400. {
+                        ui.add(
+                            Slider::new(&mut self.grid_thumb_size, 108.0..=315.0).show_value(false),
+                        );
+                    }
+                    if !self.file_filter.is_empty() && ui.small_button("×").clicked() {
+                        self.file_filter.clear();
+                    }
+                    ui.add(
+                        TextEdit::singleline(&mut self.file_filter)
+                            .hint_text(l.t("按文件名筛选", "Filter by name"))
+                            .desired_width(183.),
+                    );
+                });
+            });
+            if let Some(dir) = &self.current_dir {
+                ui.add(
+                    Label::new(RichText::new(dir.display().to_string()).color(MUTED)).truncate(),
+                );
             }
-            // Show match count when filter is active
-            if !self.file_filter.is_empty() {
-                let matched = self.filtered_indices().len();
-                let total = self.fff_files.len();
-                let label = s
-                    .files_filtered
-                    .replacen("{}", &matched.to_string(), 1)
-                    .replacen("{}", &total.to_string(), 1);
-                ui.label(egui::RichText::new(label).weak().small());
+            ui.add_space(6.);
+            if let Some(err) = &self.error_msg {
+                ui.colored_label(Color32::LIGHT_RED, err);
             }
+            self.contact_sheet(ui, ctx, false);
         });
     }
 
+    pub(super) fn contact_sheet(&mut self, ui: &mut Ui, ctx: &Context, strip: bool) {
+        let indices = self.filtered_indices();
+        if indices.is_empty() {
+            ui.colored_label(MUTED, Labels(self.language).t("未找到匹配项", "No matches"));
+            if ui.button(self.s().file_filter_clear).clicked() {
+                self.file_filter.clear();
+            }
+            return;
+        }
+        if strip {
+            ScrollArea::horizontal().id_salt("film").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for idx in indices {
+                        self.tile(ui, ctx, idx, vec2(98., 78.), true);
+                    }
+                });
+            });
+        } else {
+            let width = (ui.available_width() - 12.).max(80.);
+            let cols = (width / self.grid_thumb_size).floor().max(1.) as usize;
+            let tile = vec2(
+                (width / cols as f32 - 6.).max(40.),
+                (width / cols as f32 * 0.79).clamp(130., 310.),
+            );
+            ScrollArea::vertical().id_salt("grid").show_rows(
+                ui,
+                tile.y,
+                indices.len().div_ceil(cols),
+                |ui, rows| {
+                    for row in rows {
+                        ui.horizontal(|ui| {
+                            for &idx in &indices[row * cols..((row + 1) * cols).min(indices.len())]
+                            {
+                                self.tile(ui, ctx, idx, tile, false);
+                            }
+                        });
+                    }
+                },
+            );
+        }
+    }
+
+    fn tile(&mut self, ui: &mut Ui, ctx: &Context, idx: usize, size: Vec2, strip: bool) {
+        let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+        let selected = self.selected_index == Some(idx);
+        if strip && selected && self.studio.scroll_to_selection {
+            resp.scroll_to_me(Some(Align::Center));
+            self.studio.scroll_to_selection = false;
+        }
+        if !ui.is_rect_visible(r) {
+            return;
+        }
+        let path = &self.fff_files[idx];
+        let p = ui.painter_at(r);
+        p.rect_filled(
+            r,
+            5,
+            if selected {
+                ACTIVE
+            } else if resp.hovered() {
+                LINE
+            } else if strip {
+                WELL
+            } else {
+                PAPER
+            },
+        );
+        if selected {
+            p.rect_stroke(r, 5, (1.5, TEAL), StrokeKind::Inside);
+        }
+        let mut bounds = r.shrink(if strip { 5. } else { 10. });
+        bounds.max.y -= if strip { 15. } else { 23. };
+        if let Some(t) = self.thumbnails.get(path) {
+            let v = vec2(t.width.max(1) as f32, t.height.max(1) as f32);
+            let rect = Rect::from_center_size(bounds.center(), v * (bounds.size() / v).min_elem());
+            p.image(
+                t.texture.id(),
+                rect,
+                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                Color32::WHITE,
+            );
+        } else {
+            p.text(
+                bounds.center(),
+                Align2::CENTER_CENTER,
+                "FFF",
+                FontId::monospace(13.),
+                MUTED,
+            );
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let font = FontId::proportional(if strip { 11. } else { 14. });
+        let mut label = text::LayoutJob::simple_singleline(
+            name.to_string(),
+            font,
+            if selected { TEAL } else { INK },
+        );
+        label.wrap.max_width = bounds.width();
+        label.wrap.max_rows = 1;
+        let g = p.layout_job(label);
+        p.galley(
+            pos2(bounds.center().x - g.size().x / 2., bounds.bottom() + 3.),
+            g,
+            INK,
+        );
+        resp.context_menu(|ui| self.file_context_menu(ui, path));
+        let resp = resp
+            .on_hover_text(name)
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if resp.clicked() || resp.double_clicked() {
+            self.select_file(idx, ctx);
+            if resp.double_clicked() {
+                self.view_mode = ViewMode::Loupe;
+                self.studio.scroll_to_selection = true;
+            }
+        }
+    }
     /// 返回匹配当前过滤条件的文件索引列表（子序列模糊匹配）
     pub(super) fn filtered_indices(&self) -> Vec<usize> {
         if self.file_filter.is_empty() {
@@ -68,7 +183,7 @@ impl FffViewerApp {
                     .map(|e| e.to_string_lossy().to_lowercase())
                     .unwrap_or_default();
                 // 模糊匹配：查询字符必须按顺序出现（子序列匹配）
-                pub(super) fn subsequence(haystack: &str, needle: &str) -> bool {
+                fn subsequence(haystack: &str, needle: &str) -> bool {
                     let mut chars = haystack.chars();
                     needle.chars().all(|nc| chars.any(|hc| hc == nc))
                 }
@@ -76,129 +191,5 @@ impl FffViewerApp {
             })
             .map(|(idx, _)| idx)
             .collect()
-    }
-
-    /// 渲染缩略图网格视图，支持选择和双击进入放大镜模式
-    pub(super) fn render_grid_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let thumb_size = self.grid_thumb_size.clamp(60.0, 480.0);
-        let spacing = 8.0_f32;
-        let available_width = ui.available_width();
-        let cols = ((available_width + spacing) / (thumb_size + spacing)).max(1.0) as usize;
-
-        egui::ScrollArea::vertical()
-            .auto_shrink([false; 2])
-            .show(ui, |ui| {
-                let files = self.fff_files.clone();
-                let indices = self.filtered_indices();
-                let selected = self.selected_index;
-
-                let mut new_selection: Option<usize> = None;
-                let mut double_clicked: Option<usize> = None;
-
-                egui::Grid::new("thumb_grid")
-                    .spacing([spacing, spacing])
-                    .show(ui, |ui| {
-                        for (col_pos, idx) in indices.iter().enumerate() {
-                            let idx = *idx;
-                            let path = &files[idx];
-                            let is_selected = selected == Some(idx);
-
-                            let frame = egui::Frame::NONE
-                                .fill(if is_selected {
-                                    if ui.visuals().dark_mode {
-                                        egui::Color32::from_rgb(40, 60, 90)
-                                    } else {
-                                        egui::Color32::from_rgb(200, 220, 245)
-                                    }
-                                } else {
-                                    if ui.visuals().dark_mode {
-                                        egui::Color32::from_rgb(30, 30, 30)
-                                    } else {
-                                        egui::Color32::from_rgb(235, 235, 235)
-                                    }
-                                })
-                                .inner_margin(4.0)
-                                .corner_radius(4.0);
-
-                            let resp = frame.show(ui, |ui| {
-                                ui.vertical(|ui| {
-                                    ui.set_width(thumb_size);
-                                    // Fixed-height square area for thumbnail
-                                    let cell_h = thumb_size;
-
-                                    if let Some(entry) = self.thumbnails.get(path) {
-                                        let aspect =
-                                            entry.width as f32 / entry.height.max(1) as f32;
-                                        // Fit image within square, preserving aspect ratio
-                                        let (display_w, display_h) = if aspect >= 1.0 {
-                                            (thumb_size, thumb_size / aspect)
-                                        } else {
-                                            (thumb_size * aspect, thumb_size)
-                                        };
-                                        // Vertical centering: pad top
-                                        let pad_y = (cell_h - display_h) / 2.0;
-                                        if pad_y > 1.0 {
-                                            ui.add_space(pad_y);
-                                        }
-                                        let sized = egui::load::SizedTexture::new(
-                                            entry.texture.id(),
-                                            egui::vec2(display_w, display_h),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::top_down(egui::Align::Center),
-                                            |ui| { ui.image(sized); },
-                                        );
-                                        let pad_bottom = cell_h - display_h - pad_y;
-                                        if pad_bottom > 1.0 {
-                                            ui.add_space(pad_bottom);
-                                        }
-                                    } else {
-                                        ui.allocate_space(egui::vec2(thumb_size, cell_h));
-                                        ui.spinner();
-                                    }
-
-                                    let name = path
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().to_string())
-                                        .unwrap_or_default();
-                                    ui.with_layout(
-                                        egui::Layout::top_down(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                egui::RichText::new(&name)
-                                                    .small()
-                                                    .color(ui.visuals().weak_text_color()),
-                                            );
-                                        },
-                                    );
-                                });
-                            });
-
-                            let resp = resp.response.interact(egui::Sense::click());
-                            if resp.clicked() {
-                                new_selection = Some(idx);
-                            }
-                            if resp.double_clicked() {
-                                double_clicked = Some(idx);
-                            }
-
-                            // 右键菜单
-                            resp.context_menu(|ui| {
-                                self.file_context_menu(ui, path);
-                            });
-
-                            if (col_pos + 1) % cols == 0 {
-                                ui.end_row();
-                            }
-                        }
-                    });
-
-                if let Some(idx) = double_clicked.or(new_selection) {
-                    self.select_file(idx, ctx);
-                }
-                if double_clicked.is_some() {
-                    self.view_mode = ViewMode::Loupe;
-                }
-            });
     }
 }

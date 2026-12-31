@@ -31,28 +31,6 @@ pub(super) enum ViewMode {
     Loupe,
 }
 
-/// 每个直方图数据源独立保存的色阶参数（黑点、白点、Gamma）。
-/// 切换数据源时，当前手柄状态保存到旧源，新源的手柄状态恢复到 `manual_adjust`。
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct HistogramLevels {
-    /// 输入黑点：索引 0=总通道, 1=R, 2=G, 3=B
-    pub black: [f32; 4],
-    /// 中间调 Gamma：索引 0=总通道, 1=R, 2=G, 3=B
-    pub gamma: [f32; 4],
-    /// 输入白点：索引 0=总通道, 1=R, 2=G, 3=B
-    pub white: [f32; 4],
-}
-
-impl Default for HistogramLevels {
-    fn default() -> Self {
-        Self {
-            black: [0.0; 4],
-            gamma: [1.0; 4],
-            white: [255.0; 4],
-        }
-    }
-}
-
 /// 目录扫描深度，控制是否递归子目录查找图像文件
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum DirScanDepth {
@@ -427,8 +405,6 @@ pub(super) enum LoadingStatus {
     LoadingThumbnails,
     /// 正在加载指定文件
     LoadingFile(String),
-    /// 正在应用色彩配置
-    ApplyingColorProfile,
 }
 
 impl Default for LoadingStatus {
@@ -474,6 +450,7 @@ pub(super) enum DetailMsg {
 
 /// FFF 查看器主应用结构体，包含所有 UI 状态和数据
 pub struct FffViewerApp {
+    pub(super) studio: super::studio::Studio,
     // 目录树
     pub(super) current_dir: Option<PathBuf>,
     pub(super) expanded_dirs: HashSet<PathBuf>,
@@ -502,16 +479,12 @@ pub struct FffViewerApp {
     // 右侧面板
     pub(super) info_panel: InfoPanel,
     pub(super) manual_adjust: color::ManualAdjust,
-    /// 原始直方图 (从 raw_rgb/base_rgb 计算，用于色阶调整)
+    /// Scanner input after polarity conversion, before levels
     pub(super) histogram_raw: Option<Box<[[u32; 256]; 4]>>,
-    pub(super) histogram_raw_16: Option<Vec<Vec<u32>>>,
+    pub(super) histogram_bins: Option<Vec<Vec<u32>>>,
     /// 处理后直方图 (从最终渲染结果计算，仅显示)
     pub(super) histogram_processed: Option<Box<[[u32; 256]; 4]>>,
     pub(super) histogram_needs_update: bool,
-    /// 处理后数据源的色阶手柄状态
-    pub(super) levels_processed: HistogramLevels,
-    /// 原始数据源的色阶手柄状态
-    pub(super) levels_raw: HistogramLevels,
     pub(super) tag_filter: String,
     pub(super) expanded_setting: Option<usize>,
 
@@ -538,9 +511,6 @@ pub struct FffViewerApp {
     pub(super) active_icc_data: Option<Vec<u8>>,
     /// 应用色彩方案后的调整基线（重置按钮恢复到此状态）
     pub(super) baseline_adjust: color::ManualAdjust,
-    /// 应用色彩方案后的色阶基线
-    pub(super) baseline_levels_processed: HistogramLevels,
-    pub(super) baseline_levels_raw: HistogramLevels,
     /// 应用色彩方案后的曲线控制点基线
     pub(super) baseline_curve_points: Vec<Vec<(i64, i64, i64)>>,
 

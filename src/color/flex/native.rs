@@ -8,14 +8,7 @@ pub fn apply_rgb14(px: &mut [u16], width: usize, ic: &ImageCorrection) {
 }
 
 fn apply_with_pipeline(px: &mut [u16], width: usize, ic: &ImageCorrection, pipe: &Pipeline) {
-    for v in px.iter_mut() {
-        *v >>= 2;
-    }
-    if ic.apply_dust {
-        let ppi = ic.geometry.scanner_ppi.unwrap_or(1600);
-        let radius = (usize::from(ppi) + 225) / 450;
-        super::dust::clean(px, width, ic.dust_level, radius);
-    }
+    prepare_samples(px, width, ic);
     pipe.apply_14bit_rgb(px);
     ColorCorrection::compile(&ColorCorrParams::from_image_correction(
         &ic.color_corr,
@@ -26,6 +19,17 @@ fn apply_with_pipeline(px: &mut [u16], width: usize, ic: &ImageCorrection, pipe:
     let lightness = LightnessCurve::new(ic.lightness.clamp(0, 100) as i16, ic.apply_sliders);
     lightness.apply_14bit_rgb(px);
     sharpen::sharpen(px, width, ic, pipe, &lightness);
+}
+
+fn prepare_samples(px: &mut [u16], width: usize, ic: &ImageCorrection) {
+    for v in px.iter_mut() {
+        *v >>= 2;
+    }
+    if ic.apply_dust {
+        let ppi = ic.geometry.scanner_ppi.unwrap_or(1600);
+        let radius = (usize::from(ppi) + 225) / 450;
+        super::dust::clean(px, width, ic.dust_level, radius);
+    }
 }
 pub fn mono(p: &[u16]) -> u16 {
     (f64::from(p[1]) * 0.7154 + f64::from(p[0]) * 0.2125 + f64::from(p[2]) * 0.0721) as u16
@@ -41,6 +45,34 @@ pub fn scanner_in_batch(
     ic: &ImageCorrection,
     batch: &mut BatchCurves,
 ) -> image::DynamicImage {
+    let mut img = crop_samples(img, ic);
+    let width = img.width() as usize;
+    apply_with_pipeline(img.as_mut(), width, ic, &batch.build(ic));
+    for v in img.as_mut() {
+        *v <<= 2;
+    }
+    image::DynamicImage::ImageRgb16(orient(img, ic))
+}
+
+type SampleImage = image::ImageBuffer<image::Rgb<u16>, Vec<u16>>;
+
+/// Histogram and eyedropper share the scanner's pre-level samples and
+/// the screen coordinate system, including the legacy column packing.
+/// Values are 14-bit, after polarity conversion and before normalization.
+pub fn level_samples(img: image::DynamicImage, ic: &ImageCorrection) -> SampleImage {
+    let mut img = crop_samples(img, ic);
+    let width = img.width() as usize;
+    prepare_samples(img.as_mut(), width, ic);
+    let table: Vec<_> = (0..16384)
+        .map(|i| super::pipeline::scanner_input(i, ic.film_type != 0, ic.enhanced_shadow))
+        .collect();
+    for code in img.as_mut() {
+        *code = table[usize::from((*code).min(16383))];
+    }
+    orient(img, ic)
+}
+
+fn crop_samples(img: image::DynamicImage, ic: &ImageCorrection) -> SampleImage {
     let mut img = img.into_rgb16();
     let geometry = &ic.geometry;
     let [l, t, r, b] = geometry.crop_cm;
@@ -67,11 +99,11 @@ pub fn scanner_in_batch(
         });
     }
 
-    let width = img.width() as usize;
-    apply_with_pipeline(img.as_mut(), width, ic, &batch.build(ic));
-    for v in img.as_mut() {
-        *v <<= 2;
-    }
+    img
+}
+
+fn orient(mut img: SampleImage, ic: &ImageCorrection) -> SampleImage {
+    let geometry = &ic.geometry;
     if geometry.mirror {
         image::imageops::flip_horizontal_in_place(&mut img);
     }
@@ -82,7 +114,7 @@ pub fn scanner_in_batch(
         let rotated = image::imageops::rotate90(&img);
         img = image::ImageBuffer::from_raw(w, h, rotated.into_raw()).unwrap();
     }
-    image::DynamicImage::ImageRgb16(img)
+    img
 }
 
 use super::icm;
@@ -377,6 +409,22 @@ mod tests {
             Rgb([v[x as usize]; 3])
         }))
     }
+    #[test]
+    fn level_samples_keep_display_coordinates_and_negative_polarity() {
+        let values = [0, 4000, 16000, 32000];
+        let mut ic = neutral(1);
+        ic.geometry.mirror = true;
+        let v = level_samples(row(&values), &ic);
+        assert_eq!(
+            v.pixels().map(|p| p[1]).collect::<Vec<_>>(),
+            [8000, 4000, 1000, 0]
+        );
+        ic.film_type = 1;
+        let n = level_samples(row(&values), &ic);
+        assert_eq!(n[(3, 0)][0], 16383);
+        assert!(n[(0, 0)][0] < n[(1, 0)][0]);
+    }
+
     #[test]
     fn scanner_preserves_two_low_zero_bits() {
         let x = scanner(row(&[0, 3, 4, 12345, 65535]), &neutral(1)).into_rgb16();

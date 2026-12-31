@@ -4,6 +4,9 @@
 //! 缩略图浏览、放大查看、色彩管理、底片分割导出等功能。
 
 mod types;
+mod studio;
+mod develop;
+mod graphs;
 mod app;
 mod navigation;
 mod file_list;
