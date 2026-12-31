@@ -15,12 +15,16 @@ import numpy as np
 import tifffile
 
 
-def compare(reference, actual):
+def compare(reference, actual, resolution=False):
     with tifffile.TiffFile(reference) as src, tifffile.TiffFile(actual) as dst:
         a, b = src.pages[0], dst.pages[0]
         for field in ("shape", "dtype", "bitspersample", "photometric", "samplesperpixel"):
             if getattr(a, field) != getattr(b, field):
                 return {"status": "incompatible", "field": field}
+        if resolution:
+            for tag in (282, 283, 296):
+                if tag not in a.tags or tag not in b.tags or a.tags[tag].value != b.tags[tag].value:
+                    return {"status": "incompatible", "field": str(tag)}
         if a.dtype not in (np.bool_, np.uint8, np.uint16):
             return {"status": "unsupported"}
         if a.axes not in ("YX", "YXS") or b.axes != a.axes:
@@ -42,7 +46,7 @@ def compare(reference, actual):
                     different_samples=counts.tolist(), max_abs=maximum)
 
 
-def render(viewer, base, case):
+def render(viewer, base, case, resolution=False):
     src, ref = (base / case[field] for field in ("input", "reference"))
     if not src.is_file() or not ref.is_file():
         return {"status": "missing"}
@@ -52,7 +56,23 @@ def render(viewer, base, case):
                               capture_output=True, timeout=600, check=False)
         if proc.returncode or not out.is_file():
             return {"status": "export failed", "code": proc.returncode}
-        return compare(ref, out)
+        return compare(ref, out, resolution)
+
+
+def ordered(viewer, base, jobs, resolution):
+    """Preserve the curve history of one reference batch, including its order."""
+    with tempfile.TemporaryDirectory(prefix="fff-batch-") as tmp:
+        command = [viewer, "--flex-export-batch"]
+        pairs = []
+        for i, job in enumerate(jobs):
+            src, ref = (base / job[key] for key in ("input", "reference"))
+            if not src.is_file() or not ref.is_file():
+                raise FileNotFoundError()
+            dst = Path(tmp) / f"{i}.tif"
+            command.extend([src, dst])
+            pairs.append((ref, dst))
+        subprocess.run(command, capture_output=True, timeout=600 * len(jobs), check=True)
+        return [compare(ref, out, resolution) for ref, out in pairs]
 
 
 def main():
@@ -60,6 +80,10 @@ def main():
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--viewer", type=Path, required=True)
     parser.add_argument("--report", type=Path, help="New JSON file (never overwritten)")
+    parser.add_argument("--ordered", action="store_true",
+                        help="Use one FlexColor batch in manifest order")
+    parser.add_argument("--resolution", action="store_true",
+                        help="Require exact X/Y resolution and unit tags")
     args = parser.parse_args()
     if not args.viewer.is_file() or not args.manifest.is_file():
         parser.error("viewer or manifest missing")
@@ -76,9 +100,16 @@ def main():
     except (OSError, ValueError, TypeError, KeyError):
         parser.error("expected a nonempty array with unique anonymous string IDs")
     results = {}
-    for key, job in zip(ids, jobs):
+    batch = None
+    if args.ordered:
         try:
-            result = render(viewer, args.manifest.parent, job)
+            batch = ordered(viewer, args.manifest.parent, jobs, args.resolution)
+        except Exception as exc:
+            parser.error(f"ordered batch failed ({type(exc).__name__})")
+    for i, (key, job) in enumerate(zip(ids, jobs)):
+        try:
+            result = (batch[i] if batch is not None else
+                      render(viewer, args.manifest.parent, job, args.resolution))
         except Exception as exc:
             result = {"status": "error", "error": type(exc).__name__}
         results[key] = result

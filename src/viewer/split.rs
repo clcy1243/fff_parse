@@ -52,8 +52,13 @@ pub(super) fn display_target(
     img
 }
 
-fn render_profile(img: DynamicImage, corr: &ImageCorrection, p: &ExportPipeline) -> DynamicImage {
-    let img = finish_adjustments(native::scanner(img, corr), &p.manual_adjust);
+fn render_profile(
+    img: DynamicImage,
+    corr: &ImageCorrection,
+    p: &ExportPipeline,
+    curves: &mut native::BatchCurves,
+) -> DynamicImage {
+    let img = finish_adjustments(native::scanner_in_batch(img, corr, curves), &p.manual_adjust);
     if p.follow_flex_output {
         img
     } else {
@@ -77,7 +82,11 @@ fn save_profile(
 impl FffViewerApp {
     /// Same TIFF path as a viewer export with the current embedded entry
     /// selected and no manual overrides. Never overwrite an existing file.
-    pub(crate) fn export_embedded(src: &Path, dst: &Path) -> Result<(), String> {
+    pub(crate) fn export_embedded(
+        src: &Path,
+        dst: &Path,
+        curves: &mut native::BatchCurves,
+    ) -> Result<(), String> {
         let t = TiffFile::open(src).map_err(|e| e.to_string())?;
         let h = EditHistory::parse_from_tiff(&t).ok_or("Missing FlexColor history")?;
         let correction = h
@@ -96,7 +105,7 @@ impl FffViewerApp {
             film_lut: None,
             curve_points: Vec::new(),
         };
-        Self::export_impl(src, dst, &pipeline, true)
+        Self::export_impl(src, dst, &pipeline, true, curves)
     }
 
     // ── 导出 ─────────────────────────────────────────────────────────
@@ -153,6 +162,7 @@ impl FffViewerApp {
         let total = files.len();
         log::info!("Export all: {} files → {}", total, out_dir.display());
 
+        let mut curves = native::BatchCurves::default();
         for (i, src_path) in files.iter().enumerate() {
             let name = src_path
                 .file_stem()
@@ -178,7 +188,7 @@ impl FffViewerApp {
                 && self.manual_adjust == self.baseline_adjust
                 && self.curve_points == self.baseline_curve_points
             {
-                Self::export_embedded(src_path, &dst)
+                Self::export_embedded(src_path, &dst, &mut curves)
             } else {
                 Self::export_fff_to_tiff(src_path, &dst, &pipeline)
             };
@@ -235,7 +245,7 @@ impl FffViewerApp {
         dst: &Path,
         pipeline: &ExportPipeline,
     ) -> Result<(), String> {
-        Self::export_impl(src, dst, pipeline, false)
+        Self::export_impl(src, dst, pipeline, false, &mut Default::default())
     }
 
     fn export_impl(
@@ -243,6 +253,7 @@ impl FffViewerApp {
         dst: &Path,
         pipeline: &ExportPipeline,
         create_new: bool,
+        curves: &mut native::BatchCurves,
     ) -> Result<(), String> {
         // Guard: never overwrite the source file
         if let (Ok(src_canon), Ok(dst_canon)) = (src.canonicalize(), dst.canonicalize()) {
@@ -273,7 +284,7 @@ impl FffViewerApp {
                 "export: applying flex pipeline (film_type={})",
                 correction.film_type
             );
-            img = render_profile(img, correction, pipeline);
+            img = render_profile(img, correction, pipeline, curves);
         } else {
             // 无 active correction 时回退到旧路径
             img = color::apply_color_pipeline(
@@ -827,7 +838,7 @@ impl FffViewerApp {
         let pipeline = self.build_export_pipeline();
 
         if let Some(ref correction) = pipeline.correction {
-            img = render_profile(img, correction, &pipeline);
+            img = render_profile(img, correction, &pipeline, &mut Default::default());
         } else {
             img = color::apply_color_pipeline(
                 img,
@@ -1163,15 +1174,47 @@ fn export_viewer_fixtures() {
             assert!(Instant::now() < until, "timed out loading fixture {i}");
             std::thread::sleep(Duration::from_millis(10));
         }
+        if let Ok(view) = std::env::var("FFF_VIEWER_VIEWPORT") {
+            let (w, h) = view.split_once('x').expect("viewport WIDTHxHEIGHT in device pixels");
+            app.refresh_display_scale(egui::vec2(w.parse().unwrap(), h.parse().unwrap()), &ctx);
+        }
         let detail = app.detail.as_ref().unwrap();
         assert_eq!(&detail.path, src);
-        assert!(detail.texture.is_some());
+        let texture = detail.texture.as_ref().unwrap();
+        // Inspect the actual egui upload, including display quantization.
+        let frame = ctx.run(Default::default(), |_| {});
+        let (_, upload) = frame.textures_delta.set.iter().rev()
+            .find(|(id, _)| *id == texture.id()).expect("preview texture upload");
+        assert!(upload.pos.is_none());
+        let egui::ImageData::Color(pixels) = &upload.image else { panic!("expected color image") };
+        assert_eq!(pixels.size, texture.size());
+        if let Some(dir) = std::env::var_os("FFF_VIEWER_REFERENCE_RGB") {
+            let [w, h] = pixels.size;
+            let name = src.file_name().unwrap();
+            let path = PathBuf::from(dir).join(name).with_extension(format!("{w}x{h}.rgb"));
+            let expected = std::fs::read(path).expect("missing display RGB at this size");
+            assert_eq!(expected.len(), 3 * pixels.pixels.len());
+            let mut different = 0;
+            let mut max_abs = 0;
+            for (p, q) in pixels.pixels.iter().zip(expected.chunks_exact(3)) {
+                let rgb = [p.r(), p.g(), p.b()];
+                if rgb != q {
+                    different += 1;
+                    for (a, b) in rgb.iter().zip(q) {
+                        max_abs = max_abs.max(a.abs_diff(*b));
+                    }
+                }
+            }
+            eprintln!("preview {i} {w}x{h} different_pixels={different} max_abs={max_abs}");
+            assert_eq!(different, 0);
+        }
         assert!(app.follow_flex_output && app.use_embedded_correction);
         let history = detail.edit_history.as_ref().expect("embedded settings");
         assert_eq!(app.embedded_correction_index, Some(history.current_index));
         let pipeline = app.build_export_pipeline();
         assert!(pipeline.correction.is_some());
         let dst = out.join(src.file_name().unwrap()).with_extension("tif");
-        FffViewerApp::export_impl(src, &dst, &pipeline, true).expect("viewer TIFF export");
+        FffViewerApp::export_impl(src, &dst, &pipeline, true, &mut Default::default())
+            .expect("viewer TIFF export");
     }
 }

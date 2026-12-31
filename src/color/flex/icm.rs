@@ -101,6 +101,29 @@ pub(super) fn translate(
     source: &[u8],
     target: &[u8],
 ) -> Result<Option<Vec<u8>>, String> {
+    translate_into(samples, from, to, source, target, None)
+}
+
+#[cfg(windows)]
+pub(super) fn gray_to_display(
+    samples: &mut [u16],
+    source: &[u8],
+    target: &[u8],
+) -> Result<Vec<u16>, String> {
+    let mut dst = Vec::with_capacity(samples.len() * 3);
+    translate_into(samples, 1, 3, source, target, Some(&mut dst))?;
+    Ok(dst)
+}
+
+#[cfg(windows)]
+fn translate_into(
+    samples: &mut [u16],
+    from: usize,
+    to: usize,
+    source: &[u8],
+    target: &[u8],
+    mut expanded: Option<&mut Vec<u16>>,
+) -> Result<Option<Vec<u8>>, String> {
     use std::ffi::c_void;
     type Handle = *mut c_void;
     #[repr(C)]
@@ -200,7 +223,11 @@ pub(super) fn translate(
         {
             return Err(err());
         }
-        if let Some(ref mut v) = cmyk {
+        if let Some(ref mut out) = expanded {
+            for c in &dst[..n] {
+                out.extend(c.0[..3].iter().map(|v| v & 0xfffc));
+            }
+        } else if let Some(ref mut v) = cmyk {
             for c in &dst[..n] {
                 v.extend(c.0[..4].iter().map(|v| (v >> 8) as u8));
             }
@@ -213,6 +240,51 @@ pub(super) fn translate(
         }
     }
     Ok(cmyk)
+}
+
+/// Use the default display DC, matching FlexColor on Windows. Do not
+/// use the TIFF output profile or a path from the FFF as the monitor.
+#[cfg(windows)]
+pub(super) fn display_profile() -> Result<Vec<u8>, String> {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+    type Hdc = *mut c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetDC(hwnd: *mut c_void) -> Hdc;
+        fn ReleaseDC(hwnd: *mut c_void, dc: Hdc) -> i32;
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn GetICMProfileW(dc: Hdc, length: *mut u32, path: *mut u16) -> i32;
+    }
+    let mut buf = vec![0u16; 32768];
+    let mut len = buf.len() as u32;
+    // The system owns the DC. Release it on this same thread after the query.
+    let found = unsafe {
+        let dc = GetDC(null_mut());
+        if dc.is_null() {
+            false
+        } else {
+            let ok = GetICMProfileW(dc, &mut len, buf.as_mut_ptr());
+            ReleaseDC(null_mut(), dc);
+            ok != 0
+        }
+    };
+    if found {
+        let n = buf
+            .iter()
+            .position(|&v| v == 0)
+            .ok_or("Invalid monitor profile")?;
+        let file = String::from_utf16(&buf[..n]).map_err(|_| "Invalid monitor profile")?;
+        return profile(
+            std::path::Path::new(&file)
+                .file_name()
+                .and_then(|v| v.to_str()),
+            b"RGB ",
+        );
+    }
+    profile(Some("sRGB Color Space Profile.icm"), b"RGB ")
 }
 
 /// Positive-film neutralization depends on the actual device profiles.

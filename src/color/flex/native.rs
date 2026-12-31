@@ -1,15 +1,20 @@
 //! Common scanner path for previews and TIFF exports.
+pub use super::pipeline::BatchCurves;
 use super::{sharpen, ColorCorrParams, ColorCorrection, LightnessCurve, Pipeline};
 use crate::flexcolor::ImageCorrection;
 
 pub fn apply_rgb14(px: &mut [u16], width: usize, ic: &ImageCorrection) {
-    let pipe = Pipeline::build(ic);
+    apply_with_pipeline(px, width, ic, &Pipeline::build(ic));
+}
+
+fn apply_with_pipeline(px: &mut [u16], width: usize, ic: &ImageCorrection, pipe: &Pipeline) {
     for v in px.iter_mut() {
         *v >>= 2;
     }
     if ic.apply_dust {
-        // Radius measured for the X5 scanner path. Output DPI is not the scanner sampling rate.
-        super::dust::clean(px, width, ic.dust_level, 4);
+        let ppi = ic.geometry.scanner_ppi.unwrap_or(1600);
+        let radius = (usize::from(ppi) + 225) / 450;
+        super::dust::clean(px, width, ic.dust_level, radius);
     }
     pipe.apply_14bit_rgb(px);
     ColorCorrection::compile(&ColorCorrParams::from_image_correction(
@@ -20,7 +25,7 @@ pub fn apply_rgb14(px: &mut [u16], width: usize, ic: &ImageCorrection) {
     .apply_14bit_rgb(px);
     let lightness = LightnessCurve::new(ic.lightness.clamp(0, 100) as i16, ic.apply_sliders);
     lightness.apply_14bit_rgb(px);
-    sharpen::sharpen(px, width, ic, &pipe, &lightness);
+    sharpen::sharpen(px, width, ic, pipe, &lightness);
 }
 pub fn mono(p: &[u16]) -> u16 {
     (f64::from(p[1]) * 0.7154 + f64::from(p[0]) * 0.2125 + f64::from(p[2]) * 0.0721) as u16
@@ -28,6 +33,14 @@ pub fn mono(p: &[u16]) -> u16 {
 
 /// Crop and resample in scanner space before the tone and spatial filters.
 pub fn scanner(img: image::DynamicImage, ic: &ImageCorrection) -> image::DynamicImage {
+    scanner_in_batch(img, ic, &mut BatchCurves::default())
+}
+
+pub fn scanner_in_batch(
+    img: image::DynamicImage,
+    ic: &ImageCorrection,
+    batch: &mut BatchCurves,
+) -> image::DynamicImage {
     let mut img = img.into_rgb16();
     let geometry = &ic.geometry;
     let [l, t, r, b] = geometry.crop_cm;
@@ -55,7 +68,7 @@ pub fn scanner(img: image::DynamicImage, ic: &ImageCorrection) -> image::Dynamic
     }
 
     let width = img.width() as usize;
-    apply_rgb14(img.as_mut(), width, ic);
+    apply_with_pipeline(img.as_mut(), width, ic, &batch.build(ic));
     for v in img.as_mut() {
         *v <<= 2;
     }
@@ -196,6 +209,55 @@ fn finish(
     Ok((out, inks, embed))
 }
 
+/// Histogram handles on the screen are bytes. Exports keep the full
+/// 14-bit endpoints from the embedded history.
+pub fn display_scanner(img: DynamicImage, ic: &ImageCorrection) -> DynamicImage {
+    let mut display = ic.clone();
+    for level in display
+        .shadow
+        .iter_mut()
+        .chain(display.highlight.iter_mut())
+    {
+        *level = (*level).clamp(0, 16383) & !63;
+    }
+    scanner(img, &display)
+}
+
+/// Convert adjusted scanner values to monitor RGB before uploading a
+/// texture. Export conversion and embedding flags do not select the monitor.
+pub fn display(img: DynamicImage, ic: &ImageCorrection) -> Result<DynamicImage, String> {
+    #[cfg(windows)]
+    if matches!(ic.mode, 0 | 1 | 2 | 5)
+        && ic
+            .input_profile_name
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+    {
+        let target = icm::display_profile()?;
+        let mut rgb = img.into_rgb16();
+        if grayscale(ic) {
+            let mut gray: Vec<_> = rgb
+                .as_raw()
+                .chunks_exact(3)
+                .map(|p| mono(&[p[0] >> 2, p[1] >> 2, p[2] >> 2]) << 2)
+                .collect();
+            let converted = icm::gray_to_display(&mut gray, &gray_source(ic)?, &target)?;
+            for (pixel, converted) in rgb
+                .as_mut()
+                .chunks_exact_mut(3)
+                .zip(converted.chunks_exact(3))
+            {
+                pixel.fill(mono(&[converted[0] >> 2, converted[1] >> 2, converted[2] >> 2]) << 2);
+            }
+        } else {
+            let source = icm::profile(ic.input_profile_name.as_deref(), b"RGB ")?;
+            icm::translate(rgb.as_mut(), 3, 3, &source, &target)?;
+        }
+        return Ok(DynamicImage::ImageRgb16(rgb));
+    }
+    preview(img, ic)
+}
+
 pub fn preview(img: DynamicImage, ic: &ImageCorrection) -> Result<DynamicImage, String> {
     let (v, _, _) = finish(img, ic, true)?;
     Ok(v)
@@ -322,6 +384,19 @@ mod tests {
             x.pixels().map(|p| p[1]).collect::<Vec<_>>(),
             [0, 0, 4, 12344, 65532]
         );
+    }
+    #[test]
+    fn display_histogram_does_not_change_export_levels() {
+        let mut ic = neutral(1);
+        ic.apply_histogram = true;
+        ic.gray = [128; 4];
+        ic.highlight = [16383; 4];
+        let src = row(&[32768, 65280]);
+        let display = display_scanner(src.clone(), &ic).into_rgb16();
+        let export = scanner(src, &ic).into_rgb16();
+        assert_eq!(display.get_pixel(0, 0)[0], 8223 << 2);
+        assert_eq!(display.get_pixel(1, 0)[0], 16383 << 2);
+        assert_eq!(export.get_pixel(0, 0)[0], 32768);
     }
     #[test]
     fn clockwise_stream_preserves_the_output_shape() {

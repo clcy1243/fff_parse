@@ -1195,6 +1195,20 @@ impl TiffFile {
         self.preview_jpeg = None;
     }
 
+    /// Scanner sampling recorded in the v4 scanner header, independent of
+    /// output Resolution, Zoom, and the nominal TIFF X/Y resolution tags.
+    pub fn scanner_ppi(&self) -> Option<u16> {
+        let raw = match self.ifds.first()?.get(0xB4C7)? {
+            TagValue::Byte(b) | TagValue::Undefined(b) => b,
+            _ => return None,
+        };
+        if raw.get(4) != Some(&4) {
+            return None;
+        }
+        let ppi = u16::from_be_bytes(raw.get(27..29)?.try_into().ok()?);
+        (225..=14400).contains(&ppi).then_some(ppi)
+    }
+
     /// 从 tag 0xC519 中提取 XML plist 字符串。
     ///
     /// tag 0xC519 的前 4 字节为 XML 实际长度（大端 u32），后跟 XML 数据。
@@ -1506,6 +1520,15 @@ impl TiffFile {
     /// Sample the same uncompressed RGB raster as full-resolution export.
     /// A rendered JPEG may already contain the embedded film adjustments.
     pub fn decode_scanner_preview(&self, max_dim: u32) -> Option<image::DynamicImage> {
+        self.scanner_raster(max_dim, None)
+    }
+
+    /// FlexColor's refined preview reads the main image at an integer stride.
+    pub fn decode_flex_display(&self, stride: u32) -> Option<image::DynamicImage> {
+        self.scanner_raster(u32::MAX, Some(stride.max(1) as usize))
+    }
+
+    fn scanner_raster(&self, max_dim: u32, stride: Option<usize>) -> Option<image::DynamicImage> {
         // Find the largest uncompressed RGB IFD
         let mut best: Option<(usize, u64)> = None;
         for (idx, ifd) in self.ifds.iter().enumerate() {
@@ -1524,12 +1547,12 @@ impl TiffFile {
         }
 
         let (idx, _) = best?;
-        self.decode_ifd_downscaled(&self.ifds[idx], max_dim)
+        self.decode_ifd_downscaled(&self.ifds[idx], max_dim, stride)
     }
 
-    /// 解码指定 IFD 的未压缩 RGB 数据，通过最近邻降采样到 `max_dim` 像素内，
+    /// 普通预览按最近邻取样，FlexColor 的 16 位预览按指定步长合并扫描行。
     /// 直接从 `self.data` 读取以避免拷贝完整 Strip 数据
-    fn decode_ifd_downscaled(&self, ifd: &Ifd, max_dim: u32) -> Option<image::DynamicImage> {
+    fn decode_ifd_downscaled(&self, ifd: &Ifd, max_dim: u32, stride: Option<usize>) -> Option<image::DynamicImage> {
         let width = ifd.get_u32(0x0100)? as usize;
         let height = ifd.get_u32(0x0101)? as usize;
         let bps = ifd.get(0x0102).and_then(|v| v.as_u32()).unwrap_or(8);
@@ -1547,7 +1570,11 @@ impl TiffFile {
         let src_row_bytes = width * src_pixel_bytes;
 
         // Calculate subsample factor
-        let factor = if width as u32 > max_dim || height as u32 > max_dim {
+        let factor = if let Some(n) = stride {
+            n.min(width).min(height)
+        } else if max_dim == 0 {
+            return None;
+        } else if width as u32 > max_dim || height as u32 > max_dim {
             let fw = (width as f64 / max_dim as f64).ceil() as usize;
             let fh = (height as f64 / max_dim as f64).ceil() as usize;
             fw.max(fh).max(1)
@@ -1555,8 +1582,12 @@ impl TiffFile {
             1
         };
 
-        let out_w = (width + factor - 1) / factor;
-        let out_h = (height + factor - 1) / factor;
+        let reduce = stride.is_some() && bps == 16 && factor > 1;
+        let (out_w, out_h) = if reduce {
+            (width / factor, height / factor)
+        } else {
+            (width.div_ceil(factor), height.div_ceil(factor))
+        };
 
         // Build row-to-file-offset lookup (maps each source row to its byte offset in self.data)
         let mut row_file_offsets: Vec<usize> = Vec::with_capacity(height);
@@ -1570,7 +1601,7 @@ impl TiffFile {
             }
         }
         if row_file_offsets.len() < height {
-            row_file_offsets.resize(height, 0);
+            return None;
         }
 
         log::info!(
@@ -1581,6 +1612,9 @@ impl TiffFile {
         if bps == 16 {
             use rayon::prelude::*;
             let byte_order = self.byte_order;
+            if row_file_offsets.iter().any(|&off| off > self.data.len() || self.data.len() - off < src_row_bytes) {
+                return None;
+            }
             let out_row_len = out_w * 3; // u16 values per output row
             let mut rgb16 = vec![0u16; out_row_len * out_h];
             let data = &self.data;
@@ -1589,31 +1623,29 @@ impl TiffFile {
                 .par_chunks_mut(out_row_len)
                 .enumerate()
                 .for_each(|(out_y, row)| {
-                    let src_y = out_y * factor;
-                    if src_y >= height {
-                        return;
-                    }
-                    let row_start = row_file_offsets[src_y];
-                    for out_x in 0..out_w {
-                        let src_x = out_x * factor;
-                        if src_x >= width {
-                            break;
-                        }
-                        let base_idx = row_start + src_x * 6; // 3 channels × 2 bytes
-                        for ch in 0..3 {
-                            let byte_idx = base_idx + ch * 2;
-                            if byte_idx + 1 < data.len() {
-                                row[out_x * 3 + ch] = match byte_order {
-                                    ByteOrder::LittleEndian => u16::from_le_bytes([
-                                        data[byte_idx],
-                                        data[byte_idx + 1],
-                                    ]),
-                                    ByteOrder::BigEndian => u16::from_be_bytes([
-                                        data[byte_idx],
-                                        data[byte_idx + 1],
-                                    ]),
-                                };
+                    let last = out_y * factor;
+                    let first = if reduce { (last + 1).saturating_sub(factor) } else { last };
+                    let cols = if reduce { factor } else { 1 };
+                    // The first line is a horizontal average. Each later line
+                    // ends at y*factor. Divide once, after both axes, in 14 bits.
+                    let count = (last - first + 1) * cols;
+                    for (x, pixel) in row.chunks_exact_mut(3).enumerate() {
+                        let mut sum = [0u64; 3];
+                        for &off in &row_file_offsets[first..=last] {
+                            let base = off + x * factor * 6;
+                            for sample in data[base..base + cols * 6].chunks_exact(6) {
+                                for (v, bytes) in sum.iter_mut().zip(sample.chunks_exact(2)) {
+                                    let pair = [bytes[0], bytes[1]];
+                                    let value = match byte_order {
+                                        ByteOrder::LittleEndian => u16::from_le_bytes(pair),
+                                        ByteOrder::BigEndian => u16::from_be_bytes(pair),
+                                    };
+                                    *v += u64::from(if reduce { value >> 2 } else { value });
+                                }
                             }
+                        }
+                        for (dst, v) in pixel.iter_mut().zip(sum) {
+                            *dst = if reduce { ((v / count as u64) as u16) << 2 } else { v as u16 };
                         }
                     }
                 });
@@ -1938,5 +1970,58 @@ fn format_file_size(bytes: usize) -> String {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
     } else {
         format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+#[cfg(test)]
+mod scanner_display_tests {
+    use super::*;
+    use std::io::Cursor;
+    use tiff_writer::encoder::{colortype, TiffEncoder};
+
+    fn scanner() -> TiffFile {
+        let mut data = Cursor::new(Vec::new());
+        // Deliberately non-divisible width and height. Use distinct channel
+        // codes and nonzero low bits to catch rounding before averaging.
+        let values: Vec<u16> = (0..25)
+            .flat_map(|i| [4 * i + 3, 4 * (i % 3), 4 * (100 - i)])
+            .collect();
+        TiffEncoder::new(&mut data)
+            .unwrap()
+            .write_image::<colortype::RGB16>(5, 5, &values)
+            .unwrap();
+        TiffFile::parse(data.get_ref()).unwrap()
+    }
+
+    #[test]
+    fn display_blocks_end_on_the_sampled_row() {
+        let t = scanner();
+        let raw = t.decode_flex_display(1).unwrap().into_rgb16();
+        assert_eq!(raw.get_pixel(0, 0).0, [3, 0, 400]);
+        let small = t.decode_flex_display(2).unwrap().into_rgb16();
+        assert_eq!(small.dimensions(), (2, 2));
+        assert_eq!(small.get_pixel(0, 0).0, [0, 0, 396]);
+        assert_eq!(small.get_pixel(0, 1).0, [32, 4, 368]);
+        assert_eq!(small.get_pixel(1, 1).0, [40, 4, 360]);
+    }
+
+    #[test]
+    fn sampling_is_read_from_the_v4_header_only() {
+        let mut t = scanner();
+        assert_eq!(t.scanner_ppi(), None);
+        for (version, length, want) in [(4, 67, Some(2205)), (3, 67, None), (4, 28, None)] {
+            let mut bytes = vec![0; 67];
+            bytes[4] = version;
+            bytes[27..29].copy_from_slice(&2205u16.to_be_bytes());
+            bytes.truncate(length);
+            let tag = 0xb4c7;
+            t.ifds[0].entries.insert(tag, IfdEntry {
+                tag,
+                tiff_type: 7,
+                count: length as u32,
+                value: TagValue::Undefined(bytes),
+            });
+            assert_eq!(t.scanner_ppi(), want);
+        }
     }
 }

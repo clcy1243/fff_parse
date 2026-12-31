@@ -54,7 +54,7 @@ impl Film<'_> {
     fn detect(&mut self) {
         let r = self.radius;
         let mut top = 0;
-        while top + 2 * r + 1 < self.h {
+        while top + (2 * r + 1).max(r + 2) < self.h {
             self.top = top;
             self.bottom = (top + 2 * r + 50).min(self.h);
             let end = self.bottom - r - 3;
@@ -74,7 +74,7 @@ impl Film<'_> {
         let (w, r) = (self.w, self.radius);
         let span = 2 * r + 1;
         let n = (span * span) as f64;
-        let factor = f64::from((self.limit as f32).powi(2) / (n - 1.) as f32);
+        let factor = self.limit * self.limit / (n - 1.);
         let mut sums = vec![[0i64; 6]; w];
         let mut columns = vec![(0., 0u8); w];
         let add = |sums: &mut [[i64; 6]], y: usize, dir: i64| {
@@ -116,7 +116,14 @@ impl Film<'_> {
                 let mean = |c: usize| a[c] as f64 / n;
                 let threshold = |c: usize| (a[c + 3] as f64 - mean(c) * mean(c) * n) * factor;
                 let spot = (0..3).all(|c| {
-                    let v = mean(c) - f64::from(self.src[p][c] >> self.shift);
+                    // With radius one the three-row ring has wrapped at the
+                    // first row of an overlap. It holds row y + 3 in that slot.
+                    let center = if r == 1 && y == self.top {
+                        p + 3 * w
+                    } else {
+                        p
+                    };
+                    let v = mean(c) - f64::from(self.src[center][c] >> self.shift);
                     v > 0. && v.trunc().powi(2) > threshold(c)
                 });
                 let hor = r >= 4 && y % 3 == 0;
@@ -575,6 +582,17 @@ mod tests {
             assert!(px.iter().all(|&v| v <= 16383));
         }
     }
+    #[test]
+    fn scanner_radii_at_partial_block_boundaries() {
+        for r in [1, 2, 3, 4, 5, 7, 11, 14] {
+            for h in [4, 5, 7, 31, 48, 49, 50, 51, 52, 53, 97, 107, 153] {
+                let mut px = vec![8192; 3 * 37 * h];
+                clean(&mut px, 37, 75, r);
+                assert!(px.iter().all(|&v| v == 8192));
+            }
+        }
+    }
+
     #[test]
     fn short_final_block_and_flat_image() {
         for height in [1, 9, 10, 50, 51, 52, 58, 59, 100, 103, 162] {

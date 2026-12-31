@@ -1115,7 +1115,13 @@ impl FffViewerApp {
         };
 
         // 第1步：解码原始预览图像
-        let preview = if preset_correction.is_some() {
+        let display_stride = if self.follow_flex_output && preset_correction.is_some() {
+            detail.tiff.export_dimensions()
+                .map(|(w,h)| w.max(h).div_ceil(DISPLAY_MAX_DIM).min(w.min(h))).unwrap_or(0)
+        } else { 0 };
+        let preview = if display_stride > 0 {
+            detail.tiff.decode_flex_display(display_stride)
+        } else if preset_correction.is_some() {
             detail.tiff.decode_scanner_preview(DISPLAY_MAX_DIM)
         } else {
             detail.tiff.decode_preview_downscaled(DISPLAY_MAX_DIM)
@@ -1300,6 +1306,7 @@ impl FffViewerApp {
         let scanner_rgb = to_rgb16(&result);
         if let Some(detail) = &mut self.detail {
             detail.preview_raw = Some(preview_raw);
+            detail.display_stride = display_stride;
             detail.raw_rgb = Some(scanner_rgb);
             detail.base_rgb = detail.raw_rgb.clone();
         }
@@ -1506,10 +1513,14 @@ impl FffViewerApp {
                 corr.apply_curves,
                 corr.apply_cc
             );
-            let img = color::flex::native::scanner(flex_base_img, &corr);
+            let img = if self.follow_flex_output {
+                color::flex::native::display_scanner(flex_base_img, &corr)
+            } else {
+                color::flex::native::scanner(flex_base_img, &corr)
+            };
             let out = super::split::finish_adjustments(img, &self.residual_display_adjust());
             if self.follow_flex_output {
-                match color::flex::native::preview(out.clone(), &corr) {
+                match color::flex::native::display(out.clone(), &corr) {
                     Ok(v) => v,
                     Err(e) => {
                         log::warn!("FlexColor preview: {e}");

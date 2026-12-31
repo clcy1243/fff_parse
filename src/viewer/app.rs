@@ -393,6 +393,7 @@ impl FffViewerApp {
                         embedded_icc: result.embedded_icc,
                         base_rgb,
                         preview_raw: None,
+                        display_stride: 0,
                         raw_rgb,
                     });
 

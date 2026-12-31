@@ -117,18 +117,24 @@ fn load_app_icon() -> Option<egui::IconData> {
 
 /// 应用程序主函数，初始化日志、加载配置、设置窗口并启动 eframe 图形界面。
 fn main() {
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--flex-export")) {
+    let mode = std::env::args_os().nth(1);
+    let batch = mode.as_deref() == Some(std::ffi::OsStr::new("--flex-export-batch"));
+    if batch || mode.as_deref() == Some(std::ffi::OsStr::new("--flex-export")) {
         let paths: Vec<_> = std::env::args_os()
             .skip(2)
             .map(std::path::PathBuf::from)
             .collect();
-        if paths.len() != 2 {
+        if paths.is_empty() || paths.len() % 2 != 0 || (!batch && paths.len() != 2) {
             eprintln!("Usage: fff_viewer --flex-export input.fff new.tif");
+            eprintln!("       fff_viewer --flex-export-batch input.fff new.tif [input2.fff new2.tif ...]");
             std::process::exit(2);
         }
-        if let Err(e) = viewer::FffViewerApp::export_embedded(&paths[0], &paths[1]) {
-            eprintln!("{e}");
-            std::process::exit(1);
+        let mut curves = Default::default();
+        for pair in paths.chunks_exact(2) {
+            if let Err(e) = viewer::FffViewerApp::export_embedded(&pair[0], &pair[1], &mut curves) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
         }
         return;
     }

@@ -36,6 +36,39 @@ impl FffViewerApp {
             });
     }
 
+    /// Resample only when the integer scanner interval changes. Keep
+    /// screen geometry independent of the selected texture resolution.
+    pub(super) fn refresh_display_scale(&mut self, viewport: egui::Vec2, ctx: &egui::Context) {
+        let Some(current) = self.detail.as_ref().map(|d| d.display_stride) else { return };
+        if viewport.min_elem() <= 0.0 { return; }
+        if current == 0 && (!self.follow_flex_output || self.effective_correction().is_none()) {
+            return;
+        }
+        let Some(detail) = &mut self.detail else { return };
+        if !self.follow_flex_output {
+            // Switching back to the manual pipeline must restore its source
+            // without loading a preset over the user's adjustments.
+            if let Some(raw) = detail.tiff.decode_scanner_preview(DISPLAY_MAX_DIM) {
+                detail.preview_raw = Some(raw.into_rgb16());
+                detail.display_stride = 0;
+                self.rebuild_texture_from_base(ctx);
+            }
+            return;
+        }
+        let Some((w,h)) = detail.tiff.export_dimensions() else { return };
+        let fit = (viewport.x / w as f32).min(viewport.y / h as f32).min(1.0);
+        let scale = if self.loupe_zoom < 0.0 { 1.0 } else { fit * self.loupe_zoom };
+        let stride = ((1.0 / scale) as u32)
+            .max(w.max(h).div_ceil(DISPLAY_MAX_DIM))
+            .min(w.min(h));
+        if stride == detail.display_stride { return; }
+        if let Some(raw) = detail.tiff.decode_flex_display(stride) {
+            detail.preview_raw = Some(raw.into_rgb16());
+            detail.display_stride = stride;
+            self.rebuild_texture_from_base(ctx);
+        }
+    }
+
     /// 渲染放大镜主图区域，处理分割叠加和键盘导航
     pub(super) fn render_loupe_image(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if let Some(ref error) = self.error_msg {
@@ -45,10 +78,15 @@ impl FffViewerApp {
             return;
         }
 
+        self.refresh_display_scale(ui.available_size() * ctx.pixels_per_point(), ctx);
         // 为避免后续 self 借用冲突，先取出 texture 的 id 和尺寸（只读信息）
         let texture_info = self.detail.as_ref()
-            .and_then(|d| d.texture.as_ref())
-            .map(|t| (t.id(), t.size_vec2()));
+            .and_then(|d| d.texture.as_ref().map(|t| {
+                let factor = if d.display_stride > 0 {
+                    d.display_stride as f32 / ctx.pixels_per_point()
+                } else { 1.0 };
+                (t.id(), t.size_vec2() * factor)
+            }));
         if self.detail.is_some() {
             if let Some((texture_id, tex_size)) = texture_info {
                 let available = ui.available_size();

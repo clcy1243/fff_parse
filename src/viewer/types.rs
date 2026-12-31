@@ -366,6 +366,8 @@ pub(super) struct LoadedDetail {
     pub(super) base_rgb: Option<Rgb16Image>,
     /// 解码后的原始预览（未经任何处理），用于切换胶片类型时重新处理
     pub(super) preview_raw: Option<Rgb16Image>,
+    /// Zero for the legacy preview. Otherwise the scanner sampling interval.
+    pub(super) display_stride: u32,
     /// 扫描仪空间 16-bit 图像（反转后、色阶前），作为 rebuild 起点
     pub(super) raw_rgb: Option<Rgb16Image>,
 }

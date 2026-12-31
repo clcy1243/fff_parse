@@ -13,6 +13,7 @@ use super::parser;
 pub struct ScanGeometry {
     pub crop_cm: [f64; 4],
     pub resolution: f64,
+    pub scanner_ppi: Option<u16>,
     pub zoom: f64,
     pub mirror: bool,
     pub rotation: i64,
@@ -208,12 +209,16 @@ impl EditHistory {
     /// 利用 tag 0xC519 的精确偏移和长度前缀直接定位 XML，
     /// 避免对整个文件数据进行线性扫描。
     pub fn parse_from_tiff(tiff: &crate::tiff::TiffFile) -> Option<Self> {
-        if let Some(xml) = tiff.settings_xml() {
+        let mut history = if let Some(xml) = tiff.settings_xml() {
             Self::parse_xml(&xml)
         } else {
-            // 回退：扫描原始数据
             Self::parse(tiff.raw_data())
+        }?;
+        let ppi = tiff.scanner_ppi();
+        for entry in &mut history.settings {
+            entry.correction.geometry.scanner_ppi = ppi;
         }
+        Some(history)
     }
 
     /// 解析 Apple plist XML 字符串

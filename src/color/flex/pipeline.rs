@@ -78,26 +78,59 @@ fn inversion(i: usize, enhanced: bool) -> u16 {
     ((1.0 - x * x).powf(5.0) * MAX) as u16
 }
 
+/// Per-batch curve memory. The original two-point editor writes only
+/// the closed interval between its X coordinates. Never reuse pixel data
+/// or carry settings across independent batches or standalone exports.
+#[derive(Default)]
+pub struct BatchCurves {
+    previous: [Option<PointCurve>; 7],
+}
+
+impl BatchCurves {
+    fn update(&mut self, ic: &ImageCorrection) -> [PointCurve; 7] {
+        std::array::from_fn(|i| {
+            let mut curve = gradation_point_curve(ic, i, ic.apply_curves);
+            if let ([left, right], Some(old)) = (curve.points.as_slice(), &self.previous[i]) {
+                if left.x < right.x {
+                    let first = left.x_14bit() as usize;
+                    curve.lut[..first].copy_from_slice(&old.lut[..first]);
+                    if right.x != 255 {
+                        let after = right.x_14bit() as usize + 1;
+                        curve.lut[after..].copy_from_slice(&old.lut[after..]);
+                    }
+                }
+            }
+            curve
+        })
+    }
+
+    pub fn build(&mut self, ic: &ImageCorrection) -> Pipeline {
+        if ic.film_type != 0 && !(0..=4).contains(&ic.film_curve) {
+            self.previous = Default::default();
+            return Pipeline::legacy(ic);
+        }
+        let pts = self.update(ic);
+        let pipe = Pipeline::scanner(ic, &pts);
+        self.previous = pts.map(Some);
+        pipe
+    }
+}
+
 impl Pipeline {
     /// 按 §16.5 拓扑从 ImageCorrection 构造 pipeline 并预计算 3 条 LUT
     pub fn build(ic: &ImageCorrection) -> Self {
-        if ic.film_type == 0 || (0..=4).contains(&ic.film_curve) {
-            return Self::scanner(ic);
-        }
-        Self::legacy(ic)
+        BatchCurves::default().build(ic)
     }
 
     /// Native 14-bit scanner path. Store the normalization factor in f32,
     /// then truncate its product before entering the nested tone curves.
-    fn scanner(ic: &ImageCorrection) -> Self {
+    fn scanner(ic: &ImageCorrection, pts: &[PointCurve; 7]) -> Self {
         let gamma = GammaCurve::new(ic.gamma as f32);
         let contrast = ContrastCurve::with_enabled(
             clamp_i8(ic.contrast),
             clamp_i8(ic.brightness),
             ic.apply_sliders,
         );
-        let pts: [PointCurve; 7] =
-            std::array::from_fn(|i| gradation_point_curve(ic, i, ic.apply_curves));
         let mean = ic.gray[1..4].iter().map(|&v| v.clamp(0, 255)).sum::<i64>() / 3;
         let offset = if ic.film_type == 0 && ic.apply_histogram && ic.gray[1..4] != [128; 3] {
             super::icm::gray_offset(ic).unwrap_or_else(|why| {
@@ -170,10 +203,9 @@ impl Pipeline {
                 *dest = mapped as u16;
             }
             // The increment cap belongs to the composed scanner LUT.
-            if ic.film_type == 0 {
-                for i in 1..table.len() {
-                    table[i] = table[i].min(table[i - 1] + 64);
-                }
+            // Even inverted film can have upward steps at inset endpoints.
+            for i in 1..table.len() {
+                table[i] = table[i].min(table[i - 1] + 64);
             }
             table
         });
@@ -503,6 +535,18 @@ mod tests {
         }
         let cancelled = Pipeline::build(&ic);
         assert_eq!(cancelled.channel_luts, master.channel_luts);
+    }
+
+    #[test]
+    fn inset_endpoints_inherit_only_within_one_batch() {
+        let mut ic = default_ic();
+        let mut batch = BatchCurves::default();
+        ic.gradations[0] = vec![(0, 24, 1), (255, 230, 1)];
+        batch.build(&ic);
+        ic.gradations[0] = vec![(18, 0, 1), (227, 255, 1)];
+        let inherited = batch.build(&ic);
+        assert_eq!(inherited.channel_luts[0][0], 1536);
+        assert_eq!(Pipeline::build(&ic).channel_luts[0][0], 0);
     }
 
     #[test]

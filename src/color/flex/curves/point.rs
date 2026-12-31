@@ -6,23 +6,11 @@
 //! ## XML 与内存表示
 //!
 //! XML `<Points>` 中 x/y/dy 都是 byte (0..255)。FlexColor 内部 × 64 升到 14-bit 域
-//! （<<6；0..16320，注意不是 0..16383 而是 0..16320）。
+//! （<<6，范围为 0..16320）。两点直线末端的 255 单独扩展到 16383。
 //!
-//! ## LUT 构建（§16.8）
-//!
-//! ```text
-//! # 对每个 256 * step 的参数 t：
-//! for t in 0..=255 (步进 step_size):
-//!     (x_t, y_t) = B-spline 基函数 weighted sum over control points
-//!     # (x_t, y_t) 是 14-bit 域的坐标（已 × 64）
-//!
-//! # 相邻 t-sample 之间，在 LUT 上用**线性填充**区间 [prev_x, x_t]：
-//!     for k in prev_x..x_t:
-//!         lut[k] = lerp(prev_y, y_t, (k - prev_x) / (x_t - prev_x))
-//! ```
-//!
-//! T84 中性端点采用全阶 Bézier 基函数，按 14 位步长累加参数。
-//! 各控制点的贡献先分别截断，再累加。非中性端点保留早期近似路径。
+//! 两点曲线按整数跨度插值。多点曲线用累加步长构造 Bézier 采样，
+//! 各控制点的贡献分别截断。采样从原点开始并补齐到 (16383, 16383)，
+//! 因而移动端点与平移整条曲线的效果不同。
 
 use super::super::bspline;
 use super::{Curve, MAX_14BIT};
@@ -212,84 +200,29 @@ fn build_lut(points: &[CurvePoint], lut: &mut [u16; 16384]) {
         return;
     }
 
-    if (points[0].x, points[0].y) == (0, 0) && points.last().map(|p| (p.x, p.y)) == Some((255, 255))
-    {
-        if points.len() == 2 {
-            for (i, y) in lut.iter_mut().enumerate() {
-                *y = i as u16;
-            }
-            return;
-        }
-        if let [_, mid, _] = points {
-            if (1..255).contains(&mid.x) {
-                raster_quadratic(*mid, lut);
+    match points {
+        [p0, p1] => {
+            let (x0, y0) = (p0.x_14bit() as i32, p0.y_14bit() as i32);
+            let end = |n: u8| if n == 255 { 16383 } else { i32::from(n) << 6 };
+            let (x1, y1) = (end(p1.x), end(p1.y));
+            if x1 <= x0 {
+                lut.fill(y0 as u16);
                 return;
             }
+            // A standalone edit has no preceding curve for uncovered codes.
+            lut[..x0 as usize].fill(y0 as u16);
+            fill_span(lut, (x0, y0), (x1, y1));
+            lut[x1 as usize + 1..].fill(y1 as u16);
         }
-        if (4..=10).contains(&points.len()) {
-            raster_bezier(points, lut);
-            return;
+        [a, mid, b] if (a.x, a.y, b.x, b.y) == (0, 0, 255, 255) && (1..255).contains(&mid.x) => {
+            raster_quadratic(*mid, lut)
         }
-    }
-
-    if points.len() == 2 {
-        // 两点：纯线性填充（最常见 identity case 走这里）
-        fill_linear_between(lut, &points[0], &points[1]);
-        // LUT 末尾（x 超出最后一点）用最后一点的 y
-        let last_x_14 = points[1].x_14bit() as usize;
-        let last_y_14 = points[1].y_14bit().min(MAX_14BIT as u32) as u16;
-        for v in lut.iter_mut().skip(last_x_14.max(16384)).take(0) {
-            *v = last_y_14;
-        }
-        // 确保 LUT 完全覆盖（[last_x_14, 16384)）
-        for v in lut.iter_mut().skip(last_x_14 + 1) {
-            *v = last_y_14;
-        }
-        return;
-    }
-
-    // 多点：B-spline 采样 + 线性填充
-    // k=4 (cubic), uniform clamped knots, 256 sample steps（推测 FlexColor 用此参数）
-    build_lut_multipoint(points, lut);
-}
-
-/// 2 点之间纯线性填充
-fn fill_linear_between(lut: &mut [u16; 16384], p0: &CurvePoint, p1: &CurvePoint) {
-    let x0 = p0.x_14bit() as i64;
-    let y0 = p0.y_14bit() as i64;
-    let x1 = p1.x_14bit() as i64;
-    let y1 = p1.y_14bit() as i64;
-
-    // [0, x0) 全部 = y0
-    let x0_idx = x0.max(0).min(16384) as usize;
-    for v in lut[..x0_idx].iter_mut() {
-        *v = y0.min(MAX_14BIT as i64) as u16;
-    }
-
-    // [x0, x1] 线性插值
-    let dx = x1 - x0;
-    if dx <= 0 {
-        // 退化
-        for v in lut.iter_mut() {
-            *v = y0.min(MAX_14BIT as i64) as u16;
-        }
-        return;
-    }
-    let x1_idx = x1.max(0).min(16384) as usize;
-    for i in x0_idx..=x1_idx.min(16383) {
-        let t = (i as i64 - x0) as f64 / dx as f64;
-        let y = y0 as f64 + t * (y1 - y0) as f64;
-        lut[i] = y.clamp(0.0, MAX_14BIT as f64).round() as u16;
-    }
-
-    // (x1, 16384) 全部 = y1
-    let y1_val = y1.min(MAX_14BIT as i64) as u16;
-    for v in lut.iter_mut().skip(x1_idx + 1) {
-        *v = y1_val;
+        pts if pts.len() <= 10 => raster_bezier(pts, lut),
+        // Out-of-spec historical documents can contain more than ten points.
+        _ => build_lut_multipoint(points, lut),
     }
 }
 
-/// 多点 B-spline 采样 + 线性填充（TODO: 验证 FlexColor 精确参数）
 fn build_lut_multipoint(points: &[CurvePoint], lut: &mut [u16; 16384]) {
     let n = points.len();
     let k = 4.min(n); // cubic 或退化
@@ -406,6 +339,25 @@ mod tests {
     }
 
     #[test]
+    fn non_neutral_ends_use_integer_steps_and_a_final_span() {
+        let linear = PointCurve::from_xml_points(&[(0, 24, 1), (255, 230, 1)]);
+        assert_eq!(
+            [0, 1, 8000, 16382].map(|x| linear.compute_single(x)),
+            [1536, 1536, 7973, 14719]
+        );
+        let shaped = PointCurve::from_xml_points(&[(0, 24, 1), (101, 166, 1), (255, 230, 1)]);
+        assert_eq!(
+            [0, 1, 16382, 16383].map(|x| shaped.compute_single(x)),
+            [1536, 1537, 16357, 16383]
+        );
+        let inset = PointCurve::from_xml_points(&[(18, 24, 1), (101, 166, 1), (227, 230, 1)]);
+        assert_eq!(
+            [0, 1, 3, 16383].map(|x| inset.compute_single(x)),
+            [0, 1, 4, 16383]
+        );
+    }
+
+    #[test]
     fn from_xml_points_identity() {
         // 最常见的 XML 默认：两点 identity
         let pc = PointCurve::from_xml_points(&[(0, 0, 1), (255, 255, 1)]);
@@ -421,7 +373,7 @@ mod tests {
             CurvePoint::new(192, 200, 1),
             CurvePoint::new(255, 255, 1),
         ]);
-        // clamped B-spline 应穿过首末控制点
+        // 中性端点 Bézier 曲线在原点起始
         assert_eq!(pc.compute_single(0), 0);
         // 末点 x=255 → 14bit=16320
         let at_end = pc.compute_single(16320);
