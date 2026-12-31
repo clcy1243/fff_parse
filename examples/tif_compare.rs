@@ -15,7 +15,9 @@
 //!
 //! 选项:
 //!   -v, --verbose            ：逐测试明细
-//!   --json                   ：JSON 输出
+//!   --json                   ：JSON 输出，覆盖统计单独写入 stderr
+//!   --t6-only                ：只比较 T6，跳过其他管线及查表反推。
+//!   --flex-pipeline          ：执行 T6 并独立汇总。缺项或不可比较返回 2，评级失败返回 1。
 //!   --dump-errmap DIR        ：每个 case 导出误差热图 PNG
 //!   --find-worst N           ：打印 N 个最差像素
 //!   --meta-check             ：打印文件元信息对比
@@ -1031,7 +1033,7 @@ fn extract_tif_icc(path: &Path) -> (Option<Vec<u8>>, Option<String>) {
 
 fn load_context(
     fff_path: &Path, ref_path: &Path,
-    preset: PresetSource, no_lut_extract: bool,
+    preset: PresetSource, no_lut_extract: bool, use_ref_lut: bool,
 ) -> Result<FileContext, String> {
     let ref_dyn = image::open(ref_path)
         .map_err(|e| format!("打开参考 TIF 失败: {}", e))?;
@@ -1112,7 +1114,11 @@ fn load_context(
     };
 
     // 反推 per-preset LUT（如果是负片且尺寸匹配）
-    let ref_lut = extract_lut_from_ref(&raw_16, &reference_16, &resolved.corr);
+    let ref_lut = if use_ref_lut {
+        extract_lut_from_ref(&raw_16, &reference_16, &resolved.corr)
+    } else {
+        None
+    };
 
     Ok(FileContext {
         raw_16, reference_16, reference_color_type,
@@ -1378,9 +1384,9 @@ fn trace_pixel(ctx: &FileContext, x: u32, y: u32, icc_settings: IccSettings) {
         corr.apply_histogram, corr.apply_sliders, corr.apply_curves, corr.apply_cc, corr.apply_usm);
 }
 
-fn run_tests(
+fn run_legacy_tests(
     ctx: &FileContext, worst_n: usize, keep_output_t1: bool,
-    icc_settings: IccSettings, use_ref_lut: bool, flex_pipeline: bool,
+    icc_settings: IccSettings, use_ref_lut: bool,
 ) -> Vec<TestResult> {
     let corr = &ctx.resolved.corr;
     let adj = build_manual_adjust(corr);
@@ -1444,56 +1450,56 @@ fn run_tests(
         }
     }
 
-    // T6 — flex::Pipeline 新路径（§34 T10 Phase 3 集成测试）
-    // 用 XML ImageCorrection 直接前向计算 LUT，跳过 scanner_levels + gradation + display_adjust
-    // 与 T1 差异：T1 走"反推 LUT → 旧 pipeline"；T6 走"XML → flex curves → LUT"
-    if flex_pipeline {
-        // 架构：flex::Pipeline 已覆盖 scanner_levels + curves + display_adjust
-        // 剩余步骤：ICC（若 input != ref）+ BW desat（若 film_type=2）+ USM
-        let step1 = color::apply_flex_pipeline_no_icc(ctx.raw_16.clone(), corr);
-
-        // BW (film_type=2): T47 反编译确认用 BT.601 整数 luma（FUN_7025b1f0）
-        let step2b = if adj.film_type == 2 {
-            color::desaturate_bw_bt601(&step1)
-        } else {
-            // 非 BW：标准 ICC step
-            if let (Some(in_icc), Some(out_icc)) = (icc, ref_icc) {
-                match color::apply_icc_transform_profiles(&step1, in_icc, out_icc, icc_settings) {
-                    Ok(img) => img,
-                    Err(_) => color::apply_icc_transform_ex(
-                        &step1, in_icc, color::TargetColorSpace::SRGB, icc_settings,
-                    ).unwrap_or(step1),
-                }
-            } else if let Some(in_icc) = icc {
-                color::apply_icc_transform_ex(
-                    &step1, in_icc, color::TargetColorSpace::SRGB, icc_settings,
-                ).unwrap_or(step1)
-            } else {
-                step1
-            }
-        };
-
-        // USM（外部步骤，flex 暂未吸收）
-        let step3 = color::apply_usm(&step2b, &adj);
-        let step3 = if let Some(cal) = color::negative_c41_calibration(corr) {
-            color::apply_affine_calibration(&step3, &cal)
-        } else {
-            step3
-        };
-
-        if let Some(res) = compare_images(
-            "T6",
-            "flex::Pipeline + ICC + BW + USM",
-            step3,
-            &ctx.reference_16,
-            worst_n,
-            false,
-        ) {
-            results.push(res);
-        }
-    }
-
     results
+}
+
+// T6 uses the viewer pipeline, independently of T1–T4 and their fitted LUTs.
+fn run_t6(ctx: &FileContext, worst_n: usize, icc_settings: IccSettings) -> Option<TestResult> {
+    let corr = &ctx.resolved.corr;
+    let adj = build_manual_adjust(corr);
+    let icc = ctx.icc_data.as_deref();
+    let ref_icc = ctx.reference_icc.as_deref();
+    // 架构：flex::Pipeline 已覆盖 scanner_levels + curves + display_adjust
+    // 剩余步骤：ICC（若 input != ref）+ BW desat（若 film_type=2）+ USM
+    let step1 = color::apply_flex_pipeline_no_icc(ctx.raw_16.clone(), corr);
+
+    // 保留查看器的 BT.601 路径，原生 Gray16 复验使用 flex_export_probe。
+    let step2b = if adj.film_type == 2 {
+        color::desaturate_bw_bt601(&step1)
+    } else {
+        // 非 BW：标准 ICC step
+        if let (Some(in_icc), Some(out_icc)) = (icc, ref_icc) {
+            match color::apply_icc_transform_profiles(&step1, in_icc, out_icc, icc_settings) {
+                Ok(img) => img,
+                Err(_) => color::apply_icc_transform_ex(
+                    &step1, in_icc, color::TargetColorSpace::SRGB, icc_settings,
+                ).unwrap_or(step1),
+            }
+        } else if let Some(in_icc) = icc {
+            color::apply_icc_transform_ex(
+                &step1, in_icc, color::TargetColorSpace::SRGB, icc_settings,
+            ).unwrap_or(step1)
+        } else {
+            step1
+        }
+    };
+
+    // USM（外部步骤，flex 暂未吸收）
+    let step3 = color::apply_usm(&step2b, &adj);
+    let step3 = if let Some(cal) = color::negative_c41_calibration(corr) {
+        color::apply_affine_calibration(&step3, &cal)
+    } else {
+        step3
+    };
+
+    compare_images(
+        "T6",
+        "flex::Pipeline + ICC + BW + USM",
+        step3,
+        &ctx.reference_16,
+        worst_n,
+        false,
+    )
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -1744,6 +1750,7 @@ struct RunOptions {
     use_ref_lut: bool,
     /// T10 Phase 3：启用 FlexColor flex::Pipeline 新路径（§34）
     flex_pipeline: bool,
+    t6_only: bool,
 }
 
 /// 对 Y 做可分离高斯模糊（带 σ），返回 Y_blur
@@ -1897,12 +1904,12 @@ fn calibrate_usm(ctx: &FileContext, icc_settings: IccSettings) {
     }
 }
 
-fn process_case(case_name: &str, fff: &Path, refp: &Path, preset: PresetSource, opts: &RunOptions) -> Vec<TestResult> {
-    let ctx = match load_context(fff, refp, preset, opts.no_lut_extract) {
+fn process_case(case_name: &str, fff: &Path, refp: &Path, preset: PresetSource, opts: &RunOptions) -> Option<Vec<TestResult>> {
+    let ctx = match load_context(fff, refp, preset, opts.no_lut_extract, opts.use_ref_lut) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("  ⚠ {}: {}", case_name, e);
-            return Vec::new();
+            return None;
         }
     };
 
@@ -1927,15 +1934,22 @@ fn process_case(case_name: &str, fff: &Path, refp: &Path, preset: PresetSource, 
 
     if opts.calibrate_usm {
         calibrate_usm(&ctx, opts.icc_settings);
-        return Vec::new();
+        return Some(Vec::new());
     }
 
     let keep_t1 = opts.dump_errmap_dir.is_some();
-    let results = run_tests(&ctx, opts.find_worst, keep_t1, opts.icc_settings, opts.use_ref_lut, opts.flex_pipeline);
+    let mut results = if opts.t6_only {
+        Vec::new()
+    } else {
+        run_legacy_tests(&ctx, opts.find_worst, keep_t1, opts.icc_settings, opts.use_ref_lut)
+    };
+    if opts.flex_pipeline {
+        results.extend(run_t6(&ctx, opts.find_worst, opts.icc_settings));
+    }
 
     // Error heatmap (T1 only)
     if let Some(dir) = &opts.dump_errmap_dir {
-        if let Some(first) = results.first() {
+        if let Some(first) = results.iter().find(|r| r.id == "T1") {
             if let Some(out) = first.output_16.as_ref() {
                 std::fs::create_dir_all(dir).ok();
                 let path = dir.join(format!("{}_errmap.png", case_name));
@@ -1965,7 +1979,7 @@ fn process_case(case_name: &str, fff: &Path, refp: &Path, preset: PresetSource, 
         }
     }
 
-    results
+    Some(results)
 }
 
 fn print_summary_with_diff(
@@ -1987,22 +2001,84 @@ fn print_summary_with_diff(
     }
 }
 
-fn find_file_pairs(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
+fn find_file_pairs(dir: &Path) -> std::io::Result<Vec<(PathBuf, PathBuf)>> {
     let mut pairs = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        let fff_files: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok()).map(|e| e.path())
-            .filter(|p| p.extension().map_or(false, |e| e.eq_ignore_ascii_case("fff")))
-            .collect();
-        for fff in &fff_files {
-            let tif = fff.with_extension("tif");
-            if tif.exists() {
-                pairs.push((fff.clone(), tif));
-            }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("fff")) && !entry.file_type()?.is_dir() {
+            // Keep the expected reference in the plan even if it is absent.
+            pairs.push((path.clone(), path.with_extension("tif")));
         }
     }
     pairs.sort();
-    pairs
+    Ok(pairs)
+}
+
+// Count one outcome per planned input. An empty comparison (including a
+// dimension mismatch) must not silently improve the pass rate.
+#[derive(Debug, Default)]
+struct RunTotals {
+    planned: usize,
+    measured: usize,
+    missing: usize,
+    incomparable: usize,
+    failed: usize,
+    warned: usize,
+}
+
+impl RunTotals {
+    fn record(&mut self, missing: bool, grade: Option<Grade>) {
+        self.planned += 1;
+        if missing {
+            self.missing += 1;
+        } else if let Some(grade) = grade {
+            self.measured += 1;
+            self.failed += usize::from(grade == Grade::Fail);
+            self.warned += usize::from(grade == Grade::Warn);
+        } else {
+            self.incomparable += 1;
+        }
+    }
+
+    fn report(&self, label: &str) {
+        // Keep --json stdout compatible with the existing baseline reader.
+        eprintln!(
+            "{} planned={} measured={} missing={} incomparable={} failed={} warned={}",
+            label, self.planned, self.measured, self.missing, self.incomparable,
+            self.failed, self.warned
+        );
+    }
+
+    fn exit_code(&self) -> i32 {
+        if self.measured == 0 || self.measured != self.planned {
+            2
+        } else {
+            i32::from(self.failed != 0)
+        }
+    }
+}
+
+fn t6_grade<'a>(tests: impl Iterator<Item = (&'a str, Grade)>) -> Option<Grade> {
+    let mut hits = tests.filter(|(id, _)| *id == "T6");
+    let (_, grade) = hits.next()?;
+    hits.next().is_none().then_some(grade)
+}
+
+fn missing_files(case: &Case) -> bool {
+    let files = [("fff", &case.fff), ("ref", &case.reference)];
+    let preset = match &case.preset {
+        PresetSource::ExternalXml(p) => Some(("preset", p)),
+        _ => None,
+    };
+    let mut missing = false;
+    for (kind, p) in files.into_iter().chain(preset) {
+        if matches!(p.try_exists(), Ok(false)) {
+            eprintln!("{}: missing {} {}", case.name, kind, p.display());
+            missing = true;
+        }
+    }
+    missing
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -2014,6 +2090,7 @@ fn print_usage() {
     eprintln!("  tif_compare <file.fff> <ref.tif> [--setting N | --setting-name NAME | --preset-xml PATH]");
     eprintln!("  tif_compare --dir <path>");
     eprintln!("  tif_compare --manifest <cases.toml>");
+    eprintln!("  --flex-pipeline 单独统计 T6，--t6-only 只运行 T6。缺项或无法比较返回 2，评级失败返回 1。");
     eprintln!("  选项: -v --json --dump-errmap DIR --find-worst N --meta-check --baseline FILE.json --no-lut-extract");
 }
 
@@ -2039,6 +2116,7 @@ fn main() {
     let mut calibrate_usm_flag = false;
     let mut use_ref_lut_flag = false;
     let mut flex_pipeline_flag = false;
+    let mut t6_only = false;
     let mut positional = Vec::new();
 
     let mut i = 1;
@@ -2079,6 +2157,7 @@ fn main() {
             "--calibrate-usm" => calibrate_usm_flag = true,
             "--use-ref-lut" => use_ref_lut_flag = true,
             "--flex-pipeline" => flex_pipeline_flag = true,
+            "--t6-only" => t6_only = true,
             "--dir" =>          { i += 1; dir_path    = args.get(i).cloned(); }
             "--manifest" =>     { i += 1; manifest    = args.get(i).cloned(); }
             "--setting" =>      { i += 1; preset_idx  = args.get(i).and_then(|s| s.parse().ok()); }
@@ -2093,6 +2172,10 @@ fn main() {
         i += 1;
     }
 
+    if t6_only && (use_ref_lut_flag || errmap_dir.is_some() || trace_pixel.is_some()) {
+        eprintln!("--t6-only cannot be used with --use-ref-lut, --dump-errmap or --trace");
+        std::process::exit(2);
+    }
     let baseline = baseline_path.as_ref()
         .map(|p| load_baseline(Path::new(p)))
         .unwrap_or_default();
@@ -2101,12 +2184,13 @@ fn main() {
         verbose, json: json_output, meta_check,
         dump_errmap_dir: errmap_dir.map(PathBuf::from),
         find_worst, baseline,
-        no_lut_extract,
+        no_lut_extract: no_lut_extract || t6_only,
         icc_settings: IccSettings { intent: icc_intent, black_point_compensation: icc_bpc },
         trace_pixel,
         calibrate_usm: calibrate_usm_flag,
         use_ref_lut: use_ref_lut_flag,
-        flex_pipeline: flex_pipeline_flag,
+        flex_pipeline: flex_pipeline_flag || t6_only,
+        t6_only,
     };
 
     // Build single preset source from CLI (for single-file / dir mode)
@@ -2120,66 +2204,102 @@ fn main() {
         PresetSource::EmbeddedCurrent
     };
 
-    // Dispatch
-    let mut all_results: Vec<(String, Vec<TestResult>)> = Vec::new();
-
-    if let Some(mp) = manifest {
+    // Resolve the full plan before calling any image processing code.
+    let cases = if let Some(mp) = manifest {
         let path = PathBuf::from(&mp);
         let cases = match load_manifest(&path) {
             Ok(c) => c,
-            Err(e) => { eprintln!("manifest 加载失败: {}", e); std::process::exit(1); }
+            Err(e) => { eprintln!("manifest 加载失败: {}", e); std::process::exit(2); }
         };
         if !opts.json {
             println!("Loaded {} cases from {}", cases.len(), path.display());
         }
-        for c in &cases {
-            let results = process_case(&c.name, &c.fff, &c.reference, c.preset.clone(), &opts);
-            if !results.is_empty() {
-                all_results.push((c.name.clone(), results));
-            }
-        }
+        cases
     } else if let Some(dir) = dir_path {
-        let pairs = find_file_pairs(Path::new(&dir));
-        if pairs.is_empty() {
-            eprintln!("在 {} 未找到 .fff + .tif 配对", dir);
-            std::process::exit(1);
-        }
-        for (fff, tif) in &pairs {
-            let case_name = fff.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-            let results = process_case(&case_name, fff, tif, cli_preset.clone(), &opts);
-            if !results.is_empty() {
-                all_results.push((case_name, results));
-            }
-        }
+        find_file_pairs(Path::new(&dir)).unwrap_or_else(|e| {
+            eprintln!("{}: {}", dir, e);
+            std::process::exit(2);
+        })
+            .into_iter()
+            .map(|(fff, reference)| Case {
+                name: fff.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+                fff,
+                reference,
+                preset: cli_preset.clone(),
+            })
+            .collect()
     } else if positional.len() >= 2 {
         let fff = PathBuf::from(&positional[0]);
-        let tif = PathBuf::from(&positional[1]);
-        let case_name = fff.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        let results = process_case(&case_name, &fff, &tif, cli_preset, &opts);
-        if !results.is_empty() {
-            all_results.push((case_name, results));
-        }
+        vec![Case {
+            name: fff.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+            fff,
+            reference: PathBuf::from(&positional[1]),
+            preset: cli_preset,
+        }]
     } else {
         print_usage();
-        std::process::exit(1);
+        std::process::exit(2);
+    };
+
+    if opts.calibrate_usm && opts.flex_pipeline {
+        eprintln!("--calibrate-usm does not run T6. Run --flex-pipeline separately.");
+        std::process::exit(2);
+    }
+    let mut all_results = Vec::new();
+    let mut totals = RunTotals::default();
+    let mut t6 = RunTotals::default();
+    for case in cases {
+        if missing_files(&case) {
+            totals.record(true, None);
+            if opts.flex_pipeline {
+                t6.record(true, None);
+            }
+            continue;
+        }
+        let results = process_case(&case.name, &case.fff, &case.reference, case.preset, &opts);
+        if opts.calibrate_usm {
+            // Calibration produces no comparisons on success.
+            totals.record(false, results.map(|_| Grade::Pass));
+            continue;
+        }
+
+        let results = results.unwrap_or_default();
+        let worst = results.iter().map(|r| r.grade).max_by_key(|g| match g {
+            Grade::Strict => 0,
+            Grade::Pass => 1,
+            Grade::Warn => 2,
+            Grade::Fail => 3,
+        });
+        totals.record(false, worst);
+        if opts.flex_pipeline {
+            let grade = t6_grade(results.iter().map(|r| (r.id.as_str(), r.grade)));
+            if grade.is_none() {
+                eprintln!("{}: T6 incomparable", case.name);
+            }
+            t6.record(false, grade);
+        }
+        if !results.is_empty() {
+            all_results.push((case.name, results));
+        }
     }
 
     // Grand summary for multi-case
     if all_results.len() > 1 && !opts.json {
         println!("\n\n═══════════════════════════════════════════════════════════════════");
         println!("  GRAND SUMMARY");
+        let primary = if opts.t6_only { "T6" } else { "T1" };
         println!("═══════════════════════════════════════════════════════════════════");
         println!("  {:<30} {:>5} {:>6} {:>6} {:>6} {:>6} {:>9} {:>7}",
-            "CASE", "TESTS", "STRICT", "PASS", "WARN", "FAIL", "T1_MAE16", "T1_ΔE");
+            "CASE", "TESTS", "STRICT", "PASS", "WARN", "FAIL", format!("{primary}_MAE16"), format!("{primary}_ΔE"));
         println!("  ────────────────────────────── ───── ────── ────── ────── ────── ───────── ───────");
         let (mut tst, mut tpa, mut twa, mut tfa, mut tot) = (0usize, 0, 0, 0, 0);
         for (name, results) in &all_results {
             let (st, pa, wa, fa) = count_grades(results);
-            let (t1_mae, t1_de) = results.first()
+            let (mae, de) = results.iter().find(|r| r.id == primary)
                 .map(|r| (r.ch_all.mae_16, r.delta_e_mean))
                 .unwrap_or((f64::NAN, f64::NAN));
             println!("  {:<30} {:>5} {:>6} {:>6} {:>6} {:>6} {:>9.1} {:>7.2}",
-                name, results.len(), st, pa, wa, fa, t1_mae, t1_de);
+                name, results.len(), st, pa, wa, fa, mae, de);
             tst += st; tpa += pa; twa += wa; tfa += fa; tot += results.len();
         }
         println!("  ────────────────────────────── ───── ────── ────── ────── ────── ───────── ───────");
@@ -2187,9 +2307,42 @@ fn main() {
             "TOTAL", tot, tst, tpa, twa, tfa);
     }
 
-    // Exit code: FAIL if any test FAIL; otherwise 0
-    let any_fail = all_results.iter().any(|(_, rs)| rs.iter().any(|r| r.grade == Grade::Fail));
-    if any_fail {
-        std::process::exit(1);
+    totals.report(if opts.calibrate_usm { "CALIBRATION" } else { "CASES" });
+    let mut status = totals.exit_code();
+    if opts.flex_pipeline {
+        t6.report("T6");
+        status = status.max(t6.exit_code());
+    }
+    if status != 0 {
+        std::process::exit(status);
+    }
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+
+    #[test]
+    fn missing_and_incomparable_are_disjoint() {
+        let mut t = RunTotals::default();
+        assert_eq!(t.exit_code(), 2);
+        t.record(false, Some(Grade::Strict));
+        t.record(false, Some(Grade::Warn));
+        assert_eq!(t.exit_code(), 0);
+        t.record(false, Some(Grade::Fail));
+        assert_eq!(t.exit_code(), 1);
+        t.record(true, None);
+        t.record(false, None);
+        assert_eq!((t.planned, t.measured, t.missing, t.incomparable), (5, 3, 1, 1));
+        assert_eq!((t.failed, t.warned, t.exit_code()), (1, 1, 2));
+    }
+
+    #[test]
+    fn other_pipelines_cannot_hide_a_missing_or_failing_t6() {
+        let score = |rows: &[(&str, Grade)]| t6_grade(rows.iter().copied());
+        assert_eq!(score(&[("T1", Grade::Pass)]), None);
+        assert_eq!(score(&[("T1", Grade::Pass), ("T6", Grade::Fail)]), Some(Grade::Fail));
+        assert_eq!(score(&[("T6", Grade::Strict), ("T2", Grade::Fail)]), Some(Grade::Strict));
+        assert_eq!(score(&[("T6", Grade::Pass), ("T6", Grade::Strict)]), None);
     }
 }

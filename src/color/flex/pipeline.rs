@@ -14,16 +14,16 @@
 //!              [1] CPointCurve[Master]      mode=Sequential
 //!              [2] CNegativeCurve (shared)
 //!              [3] CNegativeCurve (per-channel)
-//!              [4] CPointCurve[UserA[ch]]   mode=AddDelta
-//!              [5] CPointCurve[UserB[ch]]   mode=SubClamp
+//!              [4] CPointCurve[R/G/B]       mode=AddDelta
+//!              [5] CPointCurve[C/M/Y]       mode=SubClamp
 //!              [6] CContrastCurve (shared)
 //!              [7] CSinglePointCurve (per-channel)
 //! ```
 //!
 //! ## Apply* 开关
 //!
-//! - `ApplySliders` → Contrast/Gamma 启用
-//! - `ApplyCurves` → Gradations (Master + UserA/B) 启用
+//! - `ApplySliders` → 对比度和亮度启用。Gamma 独立生效（T83）
+//! - `ApplyCurves` → Gradations (Master + R/G/B + C/M/Y) 启用
 //! - `ApplyHistogram` → HighShadow 使用 Shadow/Highlight/EndPoints（否则 identity-like）
 //! - `FilmType != 0` → CGammaNegCurve 启用（否则 identity）
 //!
@@ -44,9 +44,143 @@ pub struct Pipeline {
     pub channel_luts: [Box<[u16; 16384]>; 3],
 }
 
+const MAX: f64 = 16383.0;
+// These are observed single-precision storage boundaries. Keep the
+// intervening arithmetic in double precision, including the final sum.
+fn stored(x: f64) -> f64 {
+    (x as f32) as f64
+}
+fn quadratic(v: u16, control: (f64, f64)) -> u16 {
+    let a = stored(control.0 * 64.0);
+    let b = stored(control.1 * 64.0);
+    if a == b {
+        return v;
+    }
+    if !(0.0 < a && a < MAX) {
+        return v;
+    }
+    let u = f64::from(v);
+    let y = if u < a {
+        let k = stored((a - b) / (a * a));
+        let linear = stored(1.0 - 2.0 * (a - b) / a);
+        u * k * u + linear * u
+    } else {
+        let span = MAX - a;
+        let k = stored((stored(MAX - b) - span) / (span * span));
+        let d = stored(u - a);
+        d * k * d + d + b
+    };
+    stored(y).clamp(0.0, MAX) as u16
+}
+// Fixed exponent for FilmCurve 4. EnhancedShadow changes the input scale.
+fn inversion(i: usize, enhanced: bool) -> u16 {
+    let x = i as f64 / if enhanced { 17_700.0 } else { MAX };
+    ((1.0 - x * x).powf(5.0) * MAX) as u16
+}
+
 impl Pipeline {
     /// 按 §16.5 拓扑从 ImageCorrection 构造 pipeline 并预计算 3 条 LUT
     pub fn build(ic: &ImageCorrection) -> Self {
+        if ic.film_type == 0 || (0..=4).contains(&ic.film_curve) {
+            return Self::scanner(ic);
+        }
+        Self::legacy(ic)
+    }
+
+    /// Native 14-bit scanner path. Store the normalization factor in f32,
+    /// then truncate its product before entering the nested tone curves.
+    fn scanner(ic: &ImageCorrection) -> Self {
+        let gamma = GammaCurve::new(ic.gamma as f32);
+        let contrast = ContrastCurve::with_enabled(
+            clamp_i8(ic.contrast),
+            clamp_i8(ic.brightness),
+            ic.apply_sliders,
+        );
+        let pts: [PointCurve; 7] =
+            std::array::from_fn(|i| gradation_point_curve(ic, i, ic.apply_curves));
+        let mean = ic.gray[1..4].iter().map(|&v| v.clamp(0, 255)).sum::<i64>() / 3;
+        let offset = if ic.film_type == 0 && ic.apply_histogram && ic.gray[1..4] != [128; 3] {
+            super::icm::gray_offset(ic).unwrap_or_else(|why| {
+                log::warn!("Neutral compensation unavailable: {why}");
+                [0; 3]
+            })
+        } else {
+            [0; 3]
+        };
+        let channel_luts = std::array::from_fn(|c| {
+            let ch = c + 1;
+            let (lo, hi) = if ic.apply_histogram {
+                (
+                    ic.shadow[ch].clamp(0, 16382),
+                    ic.highlight[ch].clamp(1, 16383),
+                )
+            } else {
+                (0, 16383)
+            };
+            let factor = stored(MAX / (hi - lo).max(1) as f64);
+            let pivot = [(107.5, 145.1), (139.9, 124.5), (146.7, 90.4)][c];
+            let dot = |i: usize, d: i64| {
+                if ic.apply_histogram {
+                    ic.dot_color.get(i).copied().unwrap_or(d).clamp(0, 255) * 16383 / 255
+                } else {
+                    d * 16383 / 255
+                }
+            };
+            let black = dot(c, 0);
+            let white = dot(c + 7, 255);
+            let scale = stored((white - black) as f64 / MAX);
+            let mut table = Box::new([0u16; 16384]);
+            for (i, dest) in table.iter_mut().enumerate() {
+                let val = if ic.film_type != 0 {
+                    i64::from(inversion(i, ic.enhanced_shadow))
+                } else {
+                    i as i64
+                };
+                if val < lo {
+                    *dest = match ic.end_points.first() {
+                        Some(0) => black,
+                        Some(2) => 0,
+                        _ => val * black / lo,
+                    } as u16;
+                    continue;
+                }
+                if val >= hi {
+                    *dest = match ic.end_points.get(1) {
+                        Some(2) => 16383,
+                        Some(0) => white,
+                        _ if hi < 16383 => white + (val - hi) * (16383 - white) / (16384 - hi),
+                        _ => white,
+                    } as u16;
+                    continue;
+                }
+                let mut v = ((val - lo) as f64 * factor) as u16;
+                v = pts[0].compute_single(gamma.uncapped(v));
+                if ic.film_type == 1 {
+                    v = quadratic(v, (158.7, 100.6));
+                    v = quadratic(v, pivot);
+                }
+                v = (i32::from(v) + i32::from(pts[ch].compute_single(v))
+                    - i32::from(pts[ch + 3].compute_single(v)))
+                .clamp(0, 16383) as u16;
+                v = contrast.compute_single(v);
+                if ic.apply_histogram {
+                    v = quadratic(v, (ic.gray[ch] as f64, (mean + offset[c]) as f64));
+                }
+                let mapped = (black + (f64::from(v) * scale) as i64).clamp(0, 16383);
+                *dest = mapped as u16;
+            }
+            // The increment cap belongs to the composed scanner LUT.
+            if ic.film_type == 0 {
+                for i in 1..table.len() {
+                    table[i] = table[i].min(table[i - 1] + 64);
+                }
+            }
+            table
+        });
+        Self { channel_luts }
+    }
+
+    fn legacy(ic: &ImageCorrection) -> Self {
         let mut luts: [Box<[u16; 16384]>; 3] = [
             Box::new([0u16; 16384]),
             Box::new([0u16; 16384]),
@@ -69,12 +203,16 @@ impl Pipeline {
         let mut inner = AggregateCurve::new();
 
         // [0] CGammaCurve (shared)
-        let gamma = GammaCurve::with_enabled(ic.gamma as f32, ic.apply_sliders);
-        inner.children.push((Box::new(gamma), CompositionMode::Sequential));
+        let gamma = GammaCurve::new(ic.gamma as f32);
+        inner
+            .children
+            .push((Box::new(gamma), CompositionMode::Sequential));
 
         // [1] CPointCurve Master (shared)
         let master_pc = gradation_point_curve(ic, 0, ic.apply_curves);
-        inner.children.push((Box::new(master_pc), CompositionMode::Sequential));
+        inner
+            .children
+            .push((Box::new(master_pc), CompositionMode::Sequential));
 
         // [2] CNegativeCurve (shared default)
         // T21 勘误：FUN_70266ac0 严格 `FilmType == 1` 才启用（不是 != 0）
@@ -84,7 +222,9 @@ impl Pipeline {
         } else {
             NegativeCurve::disabled()
         };
-        inner.children.push((Box::new(neg_shared), CompositionMode::Sequential));
+        inner
+            .children
+            .push((Box::new(neg_shared), CompositionMode::Sequential));
 
         // [3] CNegativeCurve (per-channel)
         // film_type=1 (color neg): per-channel 有 X5 orange mask 补偿（R/G/B 不同参数）
@@ -98,16 +238,24 @@ impl Pipeline {
             },
             _ => NegativeCurve::disabled(),
         };
-        inner.children.push((Box::new(neg_ch), CompositionMode::Sequential));
+        inner
+            .children
+            .push((Box::new(neg_ch), CompositionMode::Sequential));
 
         // [4] CPointCurve User A [ch] — mode = AddDelta
-        // gradations: [Master, R-A, G-A, B-A, R-B, G-B, B-B]
+        // Gradations 按原版界面排列为总曲线、红、绿、蓝、青、品红、黄。
+        // 同一对曲线共用前一步的 v，输出 clamp(v + RGB(v) - CMY(v))。
+        // 红配青、绿配品红、蓝配黄，三组分别生成各自的查找表。
         let user_a = gradation_point_curve(ic, 1 + ch_idx, ic.apply_curves);
-        inner.children.push((Box::new(user_a), CompositionMode::AddDelta));
+        inner
+            .children
+            .push((Box::new(user_a), CompositionMode::AddDelta));
 
         // [5] CPointCurve User B [ch] — mode = SubClamp
         let user_b = gradation_point_curve(ic, 4 + ch_idx, ic.apply_curves);
-        inner.children.push((Box::new(user_b), CompositionMode::SubClamp));
+        inner
+            .children
+            .push((Box::new(user_b), CompositionMode::SubClamp));
 
         // [6] CContrastCurve (shared)
         let contrast = ContrastCurve::with_enabled(
@@ -115,7 +263,9 @@ impl Pipeline {
             clamp_i8(ic.brightness),
             ic.apply_sliders,
         );
-        inner.children.push((Box::new(contrast), CompositionMode::Sequential));
+        inner
+            .children
+            .push((Box::new(contrast), CompositionMode::Sequential));
 
         // [7] CSinglePointCurve — 默认 identity-like
         // TODO §44.5: 需追踪 XML 向它注入非默认控制点的路径
@@ -136,8 +286,12 @@ impl Pipeline {
         );
 
         let mut outer = AggregateCurve::new();
-        outer.children.push((Box::new(gamma_neg), CompositionMode::Sequential));
-        outer.children.push((Box::new(high_shadow), CompositionMode::Sequential));
+        outer
+            .children
+            .push((Box::new(gamma_neg), CompositionMode::Sequential));
+        outer
+            .children
+            .push((Box::new(high_shadow), CompositionMode::Sequential));
         outer
     }
 
@@ -146,11 +300,7 @@ impl Pipeline {
     /// 输入 u16 按 14-bit (0..16383) 解释 — 若原始是 16-bit full range，
     /// 调用方应先 `>> 2` 降到 14-bit 域；输出同域。
     pub fn apply_14bit_rgb(&self, pixels: &mut [u16]) {
-        assert_eq!(
-            pixels.len() % 3,
-            0,
-            "interleaved RGB 必须是 3 的倍数"
-        );
+        assert_eq!(pixels.len() % 3, 0, "interleaved RGB 必须是 3 的倍数");
         for chunk in pixels.chunks_exact_mut(3) {
             chunk[0] = self.channel_luts[0][(chunk[0] as usize).min(16383)];
             chunk[1] = self.channel_luts[1][(chunk[1] as usize).min(16383)];
@@ -294,9 +444,65 @@ mod tests {
             ], // 7 条全部 identity
             input_profile_name: None,
             rgb_profile_name: None,
+            gray_profile_name: None,
+            cmyk_profile_name: None,
+            end_points: vec![1, 1],
+            geometry: Default::default(),
             dot_color: vec![0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255],
             raw_params: vec![],
         }
+    }
+
+    #[test]
+    fn positive_gradations_follow_master_and_rgb_cmy_pairs() {
+        let mut ic = default_ic();
+        ic.mode = 1;
+        ic.apply_histogram = true;
+        ic.gray = [128; 4];
+        let mid = [
+            (128, 160),
+            (96, 64),
+            (128, 180),
+            (155, 104),
+            (120, 168),
+            (144, 92),
+            (128, 172),
+        ];
+        ic.gradations[0].insert(1, (128, 160, 1));
+        let master = Pipeline::build(&ic);
+        assert_eq!(master.channel_luts[0][8192], 9216);
+
+        // Independent full-range ramps from FlexColor, one added slot at a time.
+        for (i, value) in [8254, 10853, 7585, 7718, 10873, 7831]
+            .into_iter()
+            .enumerate()
+        {
+            let mut single = ic.clone();
+            let (x, y) = mid[i + 1];
+            single.gradations[i + 1].insert(1, (x, y, 1));
+            let result = Pipeline::build(&single);
+            for ch in 0..3 {
+                if ch == i % 3 {
+                    assert_eq!(result.channel_luts[ch][8192], value);
+                } else {
+                    assert_eq!(result.channel_luts[ch], master.channel_luts[ch]);
+                }
+            }
+        }
+
+        for (slot, &(x, y)) in mid.iter().enumerate().skip(1) {
+            ic.gradations[slot].insert(1, (x, y, 1));
+        }
+        let all = Pipeline::build(&ic);
+        assert_eq!(
+            all.channel_luts.each_ref().map(|table| table[8192]),
+            [6756, 12510, 6200]
+        );
+        for ch in 0..3 {
+            ic.gradations[4 + ch] = ic.gradations[1 + ch].clone();
+        }
+        let cancelled = Pipeline::build(&ic);
+        assert_eq!(cancelled.channel_luts, master.channel_luts);
     }
 
     #[test]
@@ -316,14 +522,7 @@ mod tests {
                 let out = pipe.channel_luts[ch][i as usize];
                 // 容忍 ±30 LSB（多层 rounding 累积 + PointCurve 最大值 16320 不是 16383）
                 let diff = (out as i32 - i as i32).abs();
-                assert!(
-                    diff <= 50,
-                    "ch={} v={} out={} diff={}",
-                    ch,
-                    i,
-                    out,
-                    diff
-                );
+                assert!(diff <= 50, "ch={} v={} out={} diff={}", ch, i, out, diff);
             }
         }
     }
@@ -342,12 +541,7 @@ mod tests {
         // 但后面还有 shared CNegativeCurve + per-channel + HighShadow identity_like 包装...
         // 大致应 r0 明显大于 r_mid（负片反转效果）
         // 放宽：至少 r0 > r_mid 证明 neg 生效
-        assert!(
-            r0 > r_mid,
-            "负片应 lut[0]={} > lut[mid]={}",
-            r0,
-            r_mid
-        );
+        assert!(r0 > r_mid, "负片应 lut[0]={} > lut[mid]={}", r0, r_mid);
     }
 
     #[test]
@@ -362,11 +556,7 @@ mod tests {
         let out_light = pipe.channel_luts[0][12288];
 
         assert!(out_dark < 1024, "C=20 应压低 v=1024, got {}", out_dark);
-        assert!(
-            out_light > 12288,
-            "C=20 应抬升 v=12288, got {}",
-            out_light
-        );
+        assert!(out_light > 12288, "C=20 应抬升 v=12288, got {}", out_light);
     }
 
     #[test]
@@ -406,19 +596,16 @@ mod tests {
     }
 
     #[test]
-    fn disabled_apply_sliders_bypasses_contrast_gamma() {
+    fn disabling_sliders_preserves_gamma_and_bypasses_contrast() {
         let mut ic = default_ic();
+        ic.gamma = 1.6;
+        let gamma = Pipeline::build(&ic);
+        assert_eq!(gamma.channel_luts[0][8192], 5912);
         ic.contrast = 50;
-        ic.gamma = 1.0;
+        ic.brightness = 20;
         ic.apply_sliders = false;
         let pipe = Pipeline::build(&ic);
-
-        // ApplySliders=false → Gamma/Contrast 应当失效 → LUT 近 identity
-        for i in (0..16384u16).step_by(1024) {
-            let out = pipe.channel_luts[0][i as usize];
-            let diff = (out as i32 - i as i32).abs();
-            assert!(diff <= 50, "v={} out={} diff={}", i, out, diff);
-        }
+        assert_eq!(pipe.channel_luts, gamma.channel_luts);
     }
 
     #[test]
@@ -515,6 +702,10 @@ mod tests {
         let m1 = pipe.channel_luts[1][8192];
         let m2 = pipe.channel_luts[2][8192];
         let all_same = m0 == m1 && m1 == m2;
-        assert!(!all_same, "per-ch neg 应产生不同 R/G/B: {}/{}/{}", m0, m1, m2);
+        assert!(
+            !all_same,
+            "per-ch neg 应产生不同 R/G/B: {}/{}/{}",
+            m0, m1, m2
+        );
     }
 }

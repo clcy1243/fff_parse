@@ -44,6 +44,9 @@ pub struct SidecarConfig {
     pub input_profile_name: Option<String>,
     pub preset_name: Option<String>,
     pub target_color_space: String,
+    /// Use the history entry's output mode and conversion. Older sidecars
+    /// keep their explicit target.
+    pub follow_flex_output: bool,
 
     // Split settings
     pub split_format: String,
@@ -69,6 +72,7 @@ impl SidecarConfig {
             input_profile_name: None,
             preset_name: None,
             target_color_space: "ProPhotoRGB".to_string(),
+            follow_flex_output: false,
             split_format: "Free".to_string(),
             split_portrait: false,
             split_naming_pattern: "{name}_{n}".to_string(),
@@ -378,7 +382,16 @@ fn to_xml(c: &SidecarConfig) -> String {
     if let Some(ref name) = c.preset_name {
         let _ = writeln!(s, "    <preset>{}</preset>", xml_escape(name));
     }
-    let _ = writeln!(s, "    <target_color_space>{}</target_color_space>", xml_escape(&c.target_color_space));
+    let _ = writeln!(
+        s,
+        "    <follow_flex_output>{}</follow_flex_output>",
+        c.follow_flex_output
+    );
+    let _ = writeln!(
+        s,
+        "    <target_color_space>{}</target_color_space>",
+        xml_escape(&c.target_color_space)
+    );
     s.push_str("  </color>\n");
 
     // Adjust section — 仅写 Some 字段
@@ -542,6 +555,9 @@ fn parse_xml(xml: &str) -> Option<SidecarConfig> {
     }
     if let Some(v) = tag_content(xml, "preset") {
         config.preset_name = Some(xml_unescape(&v));
+    }
+    if let Some(v) = tag_content(xml, "follow_flex_output") {
+        config.follow_flex_output = v == "true";
     }
     if let Some(v) = tag_content(xml, "target_color_space") {
         config.target_color_space = xml_unescape(&v);
@@ -801,6 +817,18 @@ mod tests {
         assert_eq!(target.saturation, 10.0);
         assert_eq!(target.exposure, 0.5);
         assert_eq!(target.brightness, 42.0, "non-overridden 字段不应变动");
+    }
+
+    #[test]
+    fn flex_output_roundtrips_without_changing_old_sidecars() {
+        let config = SidecarConfig {
+            follow_flex_output: true,
+            ..SidecarConfig::empty()
+        };
+        let xml = to_xml(&config);
+        assert!(parse_xml(&xml).unwrap().follow_flex_output);
+        let old = xml.replace("<follow_flex_output>true</follow_flex_output>", "");
+        assert!(!parse_xml(&old).unwrap().follow_flex_output);
     }
 
     #[test]

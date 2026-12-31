@@ -56,8 +56,10 @@ impl FffViewerApp {
     /// 从 correction 的 shadow/highlight/gray 加载色阶手柄值。
     /// shadow/highlight 值始终在后处理空间（对负片已是反转后的值）。
     /// FlexColor 模式：Master shadow = min(R,G,B)，Master highlight = max(R,G,B)。
-    fn load_levels_from_correction(adj: &mut color::ManualAdjust, corr: &flexcolor::ImageCorrection) {
-        if !corr.apply_histogram { return; }
+    fn load_levels_from_correction(
+        adj: &mut color::ManualAdjust,
+        corr: &flexcolor::ImageCorrection,
+    ) {
         // 先加载 per-channel (R=1, G=2, B=3) shadow/highlight
         for i in 0..4 {
             adj.levels_black[i] = (corr.shadow[i] as f32 * 4.0 / 65535.0 * 255.0).clamp(0.0, 255.0);
@@ -65,10 +67,8 @@ impl FffViewerApp {
         }
         // Master gamma 来自 Gamma 字段：FlexColor Gamma 2.0 → 显示 1.0（中性）
         adj.levels_gamma[0] = ((corr.gamma as f32) - 1.0).clamp(0.01, 3.00);
-        // Gray 字段在 FlexColor DLL 的实际 pipeline 中不参与 LUT/曲线计算，
-        // 仅在 UI/XML 路径出现；R/G/B gamma 手柄保持中性，避免把 Gray 误当成管线参数。
         for i in 1..4 {
-            adj.levels_gamma[i] = 1.0;
+            adj.levels_gamma[i] = (corr.gray[i] as f32 / 128.).clamp(0.01, 3.);
         }
         // Master shadow/highlight 从 per-channel 派生（仅用于 UI 显示，不参与图像计算）
         adj.levels_black[0] = adj.levels_black[1].min(adj.levels_black[2]).min(adj.levels_black[3]);
@@ -119,21 +119,42 @@ impl FffViewerApp {
     pub(super) fn effective_correction(&self) -> Option<flexcolor::ImageCorrection> {
         let mut corr = self.selected_correction()?;
 
+        let adj = &self.manual_adjust;
+        let base = &self.baseline_adjust;
+        if adj == base && self.curve_points == self.baseline_curve_points {
+            return Some(corr);
+        }
+        if adj.film_type != corr.film_type {
+            if adj.film_type == 2 {
+                corr.mode = 5;
+            } else if corr.film_type == 2 {
+                corr.mode = 1;
+            }
+        }
+        corr.apply_usm = adj.apply_usm;
+        corr.usm_radius = adj.usm_radius;
+        corr.usm_amount = adj.usm_amount;
+        corr.usm_dark_limit = adj.usm_dark_limit;
+        corr.usm_noise_limit = adj.usm_noise_limit;
+        corr.usm_col_factor = adj.usm_col_factor.to_vec();
+        corr.enhanced_shadow = adj.enhanced_shadow;
+        corr.apply_dust = adj.apply_dust;
+        corr.dust_level = adj.dust_level;
+        corr.apply_cn_filter = adj.apply_cn_filter;
+        corr.color_noise_radius = adj.color_noise_radius;
+        corr.noise_filter_bias = adj.noise_filter_bias;
         corr.film_type = self.manual_adjust.film_type;
         corr.film_curve = self.manual_adjust.film_curve;
         corr.apply_histogram = self.manual_adjust.apply_levels;
         corr.apply_curves = self.manual_adjust.apply_curves;
         corr.apply_cc = self.manual_adjust.apply_saturation || self.manual_adjust.apply_color_corr;
-        corr.apply_sliders = self.manual_adjust.apply_levels
-            || self.manual_adjust.apply_contrast
+        corr.apply_sliders = self.manual_adjust.apply_contrast
             || self.manual_adjust.apply_brightness
             || (self.manual_adjust.apply_shadow_depth && self.manual_adjust.lightness > 0.0);
 
-        corr.gamma = if self.manual_adjust.apply_levels {
-            (self.manual_adjust.levels_gamma[0] + 1.0).clamp(0.01, 10.0) as f64
-        } else {
-            2.0
-        };
+        if adj.levels_gamma[0] != base.levels_gamma[0] {
+            corr.gamma = (adj.levels_gamma[0] + 1.).clamp(0.01, 10.) as f64;
+        }
         corr.contrast = if self.manual_adjust.apply_contrast {
             self.manual_adjust.contrast.round() as i64
         } else {
@@ -169,17 +190,24 @@ impl FffViewerApp {
         } else {
             1.0
         };
-        corr.color_corr = self.manual_adjust.color_corr.to_vec();
+        corr.color_corr = if adj.apply_color_corr {
+            adj.color_corr.to_vec()
+        } else {
+            vec![0; 36]
+        };
         corr.gradations = self.curve_points.clone();
 
-        corr.shadow[0] = Self::histogram_boundary_14bit(self.manual_adjust.levels_black[0]);
-        corr.highlight[0] = Self::histogram_boundary_14bit(self.manual_adjust.levels_white[0]);
-        for ch in 1..4 {
-            corr.shadow[ch] = Self::histogram_boundary_14bit(self.manual_adjust.levels_black[ch]);
-            corr.highlight[ch] = Self::histogram_boundary_14bit(self.manual_adjust.levels_white[ch]);
-            corr.gray[ch] = 128;
+        for ch in 0..4 {
+            if adj.levels_black[ch] != base.levels_black[ch] {
+                corr.shadow[ch] = Self::histogram_boundary_14bit(adj.levels_black[ch]);
+            }
+            if adj.levels_white[ch] != base.levels_white[ch] {
+                corr.highlight[ch] = Self::histogram_boundary_14bit(adj.levels_white[ch]);
+            }
+            if ch > 0 && adj.levels_gamma[ch] != base.levels_gamma[ch] {
+                corr.gray[ch] = (adj.levels_gamma[ch] * 128.).round().clamp(1., 255.) as i64;
+            }
         }
-        corr.gray[0] = 128;
 
         if corr.dot_color.len() < 14 {
             corr.dot_color = vec![0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255];
@@ -196,6 +224,15 @@ impl FffViewerApp {
 
     pub(super) fn residual_display_adjust(&self) -> color::ManualAdjust {
         let mut adj = self.manual_adjust.clone();
+        // Only apply viewer overrides. Embedded camera metadata in a scanner
+        // document does not supply another exposure or color transform.
+        let base = &self.baseline_adjust;
+        if base.exposure == adj.exposure {
+            adj.apply_exposure = false;
+        }
+        if base.tint == adj.tint && base.color_temperature == adj.color_temperature {
+            adj.apply_color_temp = false;
+        }
         adj.apply_levels = false;
         adj.apply_film_curve = false;
         adj.apply_curves = false;
@@ -590,7 +627,17 @@ impl FffViewerApp {
         ui.strong(s.target_color_space);
         ui.add_space(2.0);
 
+        if profile_changed {
+            self.follow_flex_output = false;
+        }
         let old_target = self.target_color_space;
+        let old_follow = self.follow_flex_output;
+        if self.selected_correction().is_some() {
+            ui.checkbox(
+                &mut self.follow_flex_output,
+                "FlexColor · Mode / Convert / ICC",
+            );
+        }
         let current_target_label = self.target_color_space.label();
         egui::ComboBox::from_id_salt("target_colorspace_combo")
             .selected_text(current_target_label)
@@ -606,7 +653,7 @@ impl FffViewerApp {
                 }
             });
         if self.target_color_space != old_target {
-            profile_changed = true;
+            self.follow_flex_output = false;
         }
 
         ui.add_space(12.0);
@@ -753,6 +800,10 @@ impl FffViewerApp {
         if profile_changed {
             self.apply_color_profile(ctx);
             self.save_sidecar();
+        } else if old_target != self.target_color_space || old_follow != self.follow_flex_output {
+            // Switching the output must not reload the preset over manual edits.
+            self.rebuild_texture_from_base(ctx);
+            self.save_sidecar();
         }
 
         ui.add_space(12.0);
@@ -867,6 +918,7 @@ impl FffViewerApp {
         self.use_embedded_icc = config.use_embedded_icc;
         self.embedded_correction_index = config.embedded_correction_index;
         self.target_color_space = TargetColorSpace::from_str(&config.target_color_space);
+        self.follow_flex_output = config.follow_flex_output;
 
         // Look up profile by name
         self.selected_input_profile = config.input_profile_name.as_ref().and_then(|name| {
@@ -944,6 +996,7 @@ impl FffViewerApp {
             input_profile_name,
             preset_name,
             target_color_space: self.target_color_space.to_str().to_string(),
+            follow_flex_output: self.follow_flex_output,
             split_format: self.split_state.format.to_str().to_string(),
             split_portrait: self.split_state.portrait,
             split_naming_pattern: self.split_state.naming_pattern.clone(),
@@ -1062,7 +1115,12 @@ impl FffViewerApp {
         };
 
         // 第1步：解码原始预览图像
-        let preview_img = match detail.tiff.decode_preview_downscaled(DISPLAY_MAX_DIM) {
+        let preview = if preset_correction.is_some() {
+            detail.tiff.decode_scanner_preview(DISPLAY_MAX_DIM)
+        } else {
+            detail.tiff.decode_preview_downscaled(DISPLAY_MAX_DIM)
+        };
+        let preview_img = match preview {
             Some(img) => img,
             None => {
                 self.color_status = Some(format!("❌ {}: no preview", s.profile_error));
@@ -1142,6 +1200,16 @@ impl FffViewerApp {
         }
 
         if let Some(ref correction) = preset_correction {
+            self.manual_adjust.apply_levels = correction.apply_histogram;
+            self.manual_adjust.apply_saturation = correction.apply_cc;
+            self.manual_adjust.apply_contrast = correction.apply_sliders;
+            self.manual_adjust.apply_brightness = correction.apply_sliders;
+            self.manual_adjust.apply_shadow_depth = correction.apply_sliders;
+            self.manual_adjust.saturation = correction.saturation as f32;
+            self.manual_adjust.exposure = 0.;
+            self.manual_adjust.contrast = correction.contrast as f32;
+            self.manual_adjust.brightness = correction.brightness as f32;
+            self.manual_adjust.lightness = correction.lightness as f32;
             // 从色彩方案加载色阶到手柄
             Self::load_levels_from_correction(&mut self.manual_adjust, correction);
 
@@ -1151,16 +1219,12 @@ impl FffViewerApp {
             self.manual_adjust.film_gamma = correction.gamma;
 
             // 将滑块参数（饱和度/EV/对比度/亮度/阴影深度/中间调）映射到手柄
-            if correction.apply_sliders {
-                self.manual_adjust.saturation = correction.saturation as f32;
-                if (correction.ev - 1.0).abs() > 0.001 && correction.ev > 0.0 {
-                    self.manual_adjust.exposure = correction.ev.log2() as f32;
-                }
-                self.manual_adjust.contrast = correction.contrast as f32;
-                self.manual_adjust.brightness = correction.brightness as f32;
-                self.manual_adjust.lightness = correction.lightness as f32;
+            if correction.apply_sliders
+                && (correction.ev - 1.0).abs() > 0.001
+                && correction.ev > 0.0
+            {
+                self.manual_adjust.exposure = correction.ev.log2() as f32;
             }
-            // 提取色温/色调
             self.manual_adjust.color_temperature = correction.color_temperature as f32;
             self.manual_adjust.tint = correction.tint as f32;
             // 提取色彩校正矩阵
@@ -1250,8 +1314,6 @@ impl FffViewerApp {
         self.baseline_curve_points = self.curve_points.clone();
 
         self.histogram_needs_update = true;
-        self.rebuild_texture_from_base(ctx);
-
         let status_parts: Vec<&str> = [
             self.active_icc_data.as_ref().map(|_| "ICC"),
             preset_correction.as_ref().map(|c| {
@@ -1266,10 +1328,12 @@ impl FffViewerApp {
 
         self.color_status = Some(format!("✅ {} ({})", s.profile_applied, status_parts.join(" + ")));
         log::info!("Color profile applied: {}", status_parts.join(" + "));
+        self.rebuild_texture_from_base(ctx);
     }
 
     /// 重置色彩配置到默认状态，重新解码预览并应用嵌入校正
     pub(super) fn reset_color_profile(&mut self, ctx: &egui::Context) {
+        self.follow_flex_output = cfg!(windows);
         self.selected_input_profile = None;
         self.selected_preset = None;
         self.use_embedded_icc = false;
@@ -1385,6 +1449,16 @@ impl FffViewerApp {
                 detail.base_rgb = Some(scanner_rgb);
             }
 
+            self.manual_adjust.apply_levels = correction.apply_histogram;
+            self.manual_adjust.apply_saturation = correction.apply_cc;
+            self.manual_adjust.apply_contrast = correction.apply_sliders;
+            self.manual_adjust.apply_brightness = correction.apply_sliders;
+            self.manual_adjust.apply_shadow_depth = correction.apply_sliders;
+            self.manual_adjust.saturation = correction.saturation as f32;
+            self.manual_adjust.exposure = 0.;
+            self.manual_adjust.contrast = correction.contrast as f32;
+            self.manual_adjust.brightness = correction.brightness as f32;
+            self.manual_adjust.lightness = correction.lightness as f32;
             // 从色彩方案加载色阶到手柄（负片自动翻转）
             Self::load_levels_from_correction(&mut self.manual_adjust, correction);
             self.manual_adjust.film_curve = correction.film_curve;
@@ -1405,35 +1479,21 @@ impl FffViewerApp {
     /// 新管线：raw_rgb（scanner 空间）→ 渐变曲线 → 扫描仪色阶 → ICC → 显示调整 → 纹理。
     /// 色阶（film_curve + levels + gamma）在 ICC 之前应用，确保正确的色彩映射。
     pub(super) fn rebuild_texture_from_base(&mut self, ctx: &egui::Context) {
-        // 在拿 &mut self.detail 之前先 clone 出需要的数据（避免借用冲突）
-        // T33: flex pipeline 需要真正 raw scanner 数据（preview_raw），
-        // 而 raw_rgb 是 apply_film_processing 输出（已反转），double-invert 会把 G/B 压到 0。
-        let (flex_base, legacy_base) = {
-            let Some(detail) = &self.detail else { return };
-            let legacy = detail.raw_rgb.as_ref().or(detail.base_rgb.as_ref());
-            let Some(legacy) = legacy else { return };
-            let flex = detail.preview_raw.as_ref().unwrap_or(legacy);
-            (flex.clone(), legacy.clone())
+        let Some(detail) = &self.detail else { return };
+        let Some(legacy) = detail.raw_rgb.as_ref().or(detail.base_rgb.as_ref()) else {
+            return;
         };
-
-        // T32 diag: dump pipeline stages means
-        fn mean_8bit(img: &image::DynamicImage) -> (f64, f64, f64) {
-            let rgb = img.clone().into_rgb16();
-            let mut sr=0u64; let mut sg=0u64; let mut sb=0u64; let mut n=0u64;
-            for p in rgb.pixels() {
-                sr += p[0] as u64; sg += p[1] as u64; sb += p[2] as u64;
-                n += 1;
+        let adjusted = if let Some(mut corr) = self.effective_correction() {
+            let raw = detail.preview_raw.as_ref().unwrap_or(legacy);
+            // Crop coordinates are in centimetres at the original resolution.
+            if let Some((w, h)) = detail.tiff.export_dimensions() {
+                let sx = raw.width() as f64 / f64::from(w);
+                let sy = raw.height() as f64 / f64::from(h);
+                for (v, scale) in corr.geometry.crop_cm.iter_mut().zip([sx, sy, sx, sy]) {
+                    *v *= scale;
+                }
             }
-            (sr as f64/n as f64/257.0, sg as f64/n as f64/257.0, sb as f64/n as f64/257.0)
-        }
-        let flex_base_img = image::DynamicImage::ImageRgb16(flex_base.clone());
-        let legacy_base_img = image::DynamicImage::ImageRgb16(legacy_base.clone());
-        let (fr, fg, fb) = mean_8bit(&flex_base_img);
-        let (lr, lg, lb) = mean_8bit(&legacy_base_img);
-        log::debug!("[viewer] flex_base (preview_raw) means: R={:.1} G={:.1} B={:.1}", fr, fg, fb);
-        log::debug!("[viewer] legacy_base (raw_rgb)  means: R={:.1} G={:.1} B={:.1}", lr, lg, lb);
-
-        let adjusted = if let Some(corr) = self.effective_correction() {
+            let flex_base_img = image::DynamicImage::ImageRgb16(raw.clone());
             log::debug!(
                 "[viewer] flex path | film_type={} gamma={} contrast={} brightness={} lightness={} sat={} hist={} curves={} cc={}",
                 corr.film_type,
@@ -1446,28 +1506,29 @@ impl FffViewerApp {
                 corr.apply_curves,
                 corr.apply_cc
             );
-            let mut out = color::apply_flex_pipeline(
-                flex_base_img,
-                &corr,
-                self.active_icc_data.as_deref(),
-                self.target_color_space,
-                Default::default(),
-            );
-            if corr.film_type == 2 {
-                out = color::desaturate_bw_bt601(&out);
-            }
-            let residual = self.residual_display_adjust();
-            let out = color::apply_display_adjust(&out, &residual);
-            let out = color::apply_usm(&out, &self.manual_adjust);
-            if let Some(cal) = color::negative_c41_calibration(&corr) {
-                color::apply_affine_calibration(&out, &cal)
+            let img = color::flex::native::scanner(flex_base_img, &corr);
+            let out = super::split::finish_adjustments(img, &self.residual_display_adjust());
+            if self.follow_flex_output {
+                match color::flex::native::preview(out.clone(), &corr) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        log::warn!("FlexColor preview: {e}");
+                        self.color_status = Some(format!("❌ {e}"));
+                        out
+                    }
+                }
             } else {
-                out
+                super::split::display_target(
+                    out,
+                    &corr,
+                    self.active_icc_data.as_deref(),
+                    self.target_color_space,
+                )
             }
         } else {
             log::debug!("[viewer] legacy path (no correction)");
             color::apply_color_pipeline(
-                legacy_base_img,
+                image::DynamicImage::ImageRgb16(legacy.clone()),
                 &self.manual_adjust,
                 &self.curve_points,
                 self.extracted_film_lut.as_ref(),

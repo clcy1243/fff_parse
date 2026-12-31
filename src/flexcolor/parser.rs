@@ -227,6 +227,7 @@ fn parse_single_setting(dict_node: &XmlNode) -> Option<ImageSetting> {
     let mut created = DateTime::default();
     let mut modified = DateTime::default();
     let mut correction = ImageCorrection::default();
+    let mut geometry = super::model::ScanGeometry::default();
 
     let mut i = 0;
     while i + 1 < children.len() {
@@ -240,12 +241,37 @@ fn parse_single_setting(dict_node: &XmlNode) -> Option<ImageSetting> {
             "Created" => created = parse_datetime_dict(val),
             "Modified" => modified = parse_datetime_dict(val),
             "ImageCorrection" => correction = parse_image_correction(val),
+            "ImageDescription" => {
+                for pair in element_children(val).chunks_exact(2) {
+                    let name = get_element_text(pair[0]).unwrap_or_default();
+                    let v = get_element_text(pair[1]).unwrap_or_default();
+                    let number = v.parse::<f64>().unwrap_or(0.);
+                    if !number.is_finite() {
+                        continue;
+                    }
+                    match name.as_str() {
+                        "CropLeft" => geometry.crop_cm[0] = number,
+                        "CropTop" => geometry.crop_cm[1] = number,
+                        "CropRight" => geometry.crop_cm[2] = number,
+                        "CropBottom" => geometry.crop_cm[3] = number,
+                        "Zoom" => geometry.zoom = number,
+                        "Resolution" => geometry.resolution = number,
+                        "Rotation" => geometry.rotation = number as i64,
+                        "Mirror" => {
+                            geometry.mirror =
+                                get_element_name(pair[1]) == Some("true") || v == "true"
+                        }
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
         }
 
         i += 2;
     }
 
+    correction.geometry = geometry;
     Some(ImageSetting {
         name,
         info,
@@ -384,6 +410,9 @@ fn parse_image_correction(dict_node: &XmlNode) -> ImageCorrection {
                     corr.rgb_profile_name = Some(name);
                 }
             }
+            "GrayProfile" => corr.gray_profile_name = get_profile_name_from_dict(val),
+            "CMYKProfile" => corr.cmyk_profile_name = get_profile_name_from_dict(val),
+            "EndPoints" => corr.end_points = parse_int_array(val),
             "DotColor" => {
                 corr.dot_color = parse_int_array(val);
             }

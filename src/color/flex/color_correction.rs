@@ -5,28 +5,10 @@
 //! - `this+0x4fc` 存 Saturation (int16)
 //! - `this+0x88` 是 ApplyCC 启用位
 //!
-//! ## 真实算法（§49.1）
-//!
-//! **不是 6 通道矩阵**，而是：
-//!
-//! 1. **Compile 阶段** (`FUN_702d57b0`): 6×6 源矩阵 + Saturation → 3×6 编译矩阵
-//! 2. **Apply 阶段** (`FUN_702d4b50`): 对每像素：
-//!    - 从 RGB 计算 6 个 "opponent-excess" 色彩项
-//!    - delta[ch] = dot(M3x6[ch], chromas) / 100
-//!    - out[ch] = clamp14(rgb[ch] - delta[ch])
-//!
-//! 位置：per-channel LUT apply 之后，Lightness apply 之前。
-//!
-//! ## 6 个 opponent-excess 项（§49.1）
-//!
-//! | 索引 | 公式 | 含义 |
-//! |------|------|------|
-//! | 0 | max(0, B - max(R,G)) | pure blue excess |
-//! | 1 | max(0, G - max(R,B)) | pure green excess |
-//! | 2 | max(0, min(R,G) - B) | yellow content |
-//! | 3 | max(0, min(R,B) - G) | magenta content |
-//! | 4 | max(0, min(G,B) - R) | cyan content |
-//! | 5 | max(0, R - max(G,B)) | pure red excess |
+//! T83 在动态行缓冲区和完整 TIFF 上复核了矩阵顺序及取整。
+//! 行依次对应红、绿、蓝、青、品红、黄。列依次影响 GB、RB、RG、R、G、B。
+//! 在三通道查表后、Lightness 之前计算。先合并六个色彩分量的贡献，
+//! 从原通道值中减去百分比，最后截断并限制到 14 位范围。
 //!
 //! ## Identity fast-path（§49.4）
 //!
@@ -48,11 +30,7 @@ pub struct ColorCorrParams {
 
 impl ColorCorrParams {
     /// 从扁平 36 元素 vec（ImageCorrection.color_corr）+ saturation + apply_cc 构造
-    pub fn from_image_correction(
-        color_corr: &[i64],
-        saturation: i64,
-        apply_cc: bool,
-    ) -> Self {
+    pub fn from_image_correction(color_corr: &[i64], saturation: i64, apply_cc: bool) -> Self {
         let mut matrix = [[0i16; 6]; 6];
         for (i, &v) in color_corr.iter().take(36).enumerate() {
             matrix[i / 6][i % 6] = v.clamp(i16::MIN as i64, i16::MAX as i64) as i16;
@@ -71,7 +49,7 @@ impl ColorCorrParams {
         self.matrix
             .iter()
             .flatten()
-            .any(|&c| c != -self.saturation)
+            .any(|&c| i32::from(c) != -i32::from(self.saturation))
     }
 
     /// 是否启用 apply（§52 chroma permutation 修复后启用）
@@ -143,41 +121,30 @@ impl ColorCorrection {
         }
     }
 
-    /// 单 RGB 像素 apply（§52 `FUN_702d4b50` 核心循环，agent 验证）
-    ///
-    /// DLL 把 6 个 chroma 按 `[B_exc, G_exc, R_exc, yellow, magenta, cyan]` 存栈，
-    /// 但 M3x6 列索引 k=0..5 按 `[R_exc, G_exc, B_exc, cyan, magenta, yellow]` 访问。
-    /// 等价于对 dot-product 应用 permutation `[2,1,0,5,4,3]`。
+    /// 输入为一个 14 位 RGB 像素。六个色彩分量均由同一输入计算。
     pub fn apply_rgb_chunk(&self, chunk: &mut [u16]) {
         debug_assert_eq!(chunk.len(), 3);
         if !self.enabled {
             return;
         }
-
-        let r = chunk[0] as i32;
-        let g = chunk[1] as i32;
-        let b = chunk[2] as i32;
-
-        // DLL chroma 顺序（c0..c5），与 FUN_702d4b50 栈槽一致
-        let c = [
-            (b - r.max(g)).max(0) as f32,         // c0: pure blue excess
-            (g - r.max(b)).max(0) as f32,         // c1: pure green excess
-            (r - g.max(b)).max(0) as f32,         // c2: pure red excess
-            (r.min(g) - b).max(0) as f32,         // c3: yellow content
-            (r.min(b) - g).max(0) as f32,         // c4: magenta content
-            (g.min(b) - r).max(0) as f32,         // c5: cyan content
+        let [r, g, b] = [chunk[0], chunk[1], chunk[2]];
+        let chroma = [
+            r.saturating_sub(g.max(b)),
+            g.saturating_sub(r.max(b)),
+            b.saturating_sub(r.max(g)),
+            g.min(b).saturating_sub(r),
+            r.min(b).saturating_sub(g),
+            r.min(g).saturating_sub(b),
         ];
-
-        // DLL M3x6 列 → chroma permutation (agent 验证 R-row；G/B 推定同)
-        const PERM: [usize; 6] = [2, 1, 0, 5, 4, 3];
-
-        for (ch, val) in chunk.iter_mut().enumerate() {
-            let mut sum = 0.0f32;
-            for k in 0..6 {
-                sum += (self.m3x6[ch][k] as f32) * c[PERM[k]];
-            }
-            let delta = (sum / 100.0).round() as i32;
-            *val = ((*val as i32) - delta).clamp(0, MAX_14BIT as i32) as u16;
+        for (v, coeffs) in chunk.iter_mut().zip(&self.m3x6) {
+            let sum: i64 = coeffs
+                .iter()
+                .zip(chroma)
+                .map(|(&m, c)| i64::from(m) * i64::from(c))
+                .sum();
+            // T83 BC01 观测到 14 - 2.10 输出 11，负校正也在合并后截断。
+            let scaled = 100 * i64::from(*v) - sum;
+            *v = (scaled / 100).clamp(0, i64::from(MAX_14BIT)) as u16;
         }
     }
 
@@ -352,6 +319,58 @@ mod tests {
         assert_eq!(params.matrix[5][5], 35);
         assert_eq!(params.saturation, 10);
         assert!(params.apply_cc);
+    }
+
+    #[test]
+    fn truncate_after_subtraction() {
+        let mut p = zero_params();
+        for (percent, expected) in [(30, [8195, 11, 8185]), (-27, [8195, 15, 8189])] {
+            p.matrix[0][0] = percent;
+            let mut px = [8195, 14, 8188];
+            ColorCorrection::compile(&p).apply_rgb_chunk(&mut px);
+            assert_eq!(px, expected);
+        }
+    }
+
+    #[test]
+    fn combine_hues_before_truncating() {
+        let mut p = zero_params();
+        // 1 red and 1 yellow, both contributing to blue.
+        p.matrix[0][5] = 15;
+        p.matrix[5][5] = 15;
+        let mut px = [102, 101, 100];
+        ColorCorrection::compile(&p).apply_rgb_chunk(&mut px);
+        assert_eq!(px, [102, 101, 99]);
+    }
+
+    #[test]
+    fn all_hue_rows_and_output_columns() {
+        let hues = [
+            [1, 0, 0],
+            [0, 1, 0],
+            [0, 0, 1],
+            [0, 1, 1],
+            [1, 0, 1],
+            [1, 1, 0],
+        ];
+        let channels = [
+            [0, 1, 1],
+            [1, 0, 1],
+            [1, 1, 0],
+            [1, 0, 0],
+            [0, 1, 0],
+            [0, 0, 1],
+        ];
+        for (i, hue) in hues.iter().enumerate() {
+            for (j, mask) in channels.iter().enumerate() {
+                let mut p = zero_params();
+                p.matrix[i][j] = 30;
+                let mut px = hue.map(|c| 1000u16 + 100 * c);
+                let expected: [u16; 3] = std::array::from_fn(|ch| px[ch] - 30 * mask[ch]);
+                ColorCorrection::compile(&p).apply_rgb_chunk(&mut px);
+                assert_eq!(px, expected, "row {i}, col {j}");
+            }
+        }
     }
 
     #[test]

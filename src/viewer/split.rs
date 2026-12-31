@@ -11,7 +11,93 @@ use std::path::Path;
 use fff_viewer::color;
 use fff_viewer::tiff::TiffFile;
 
+use fff_viewer::{
+    color::flex::native,
+    flexcolor::{EditHistory, ImageCorrection},
+};
+use image::DynamicImage;
+
+// Manual display-only controls are not part of the scanner LUT.
+pub(super) fn finish_adjustments(img: DynamicImage, a: &color::ManualAdjust) -> DynamicImage {
+    if (a.apply_exposure && a.exposure != 0.)
+        || (a.apply_color_temp && (a.tint != 0. || a.color_temperature != 0.))
+        || (a.apply_midtone && a.midtone != 0.)
+        || (a.apply_highlights && a.highlights != 0.)
+        || (a.apply_shadows && a.shadows != 0.)
+        || (a.apply_shadow_depth && a.lightness < 0.)
+        || (a.apply_color_balance && [a.r_shift, a.g_shift, a.b_shift] != [0.; 3])
+    {
+        color::apply_display_adjust(&img, a)
+    } else {
+        img
+    }
+}
+
+pub(super) fn display_target(
+    img: DynamicImage,
+    corr: &ImageCorrection,
+    icc: Option<&[u8]>,
+    target: color::TargetColorSpace,
+) -> DynamicImage {
+    let mut img = if let Some(data) = icc {
+        color::apply_icc_transform_ex(&img, data, target, Default::default()).unwrap_or(img)
+    } else {
+        img
+    };
+    if matches!(corr.mode, 2 | 3 | 5) {
+        let mut c = corr.clone();
+        c.convert = false;
+        img = native::preview(img.clone(), &c).unwrap_or(img);
+    }
+    img
+}
+
+fn render_profile(img: DynamicImage, corr: &ImageCorrection, p: &ExportPipeline) -> DynamicImage {
+    let img = finish_adjustments(native::scanner(img, corr), &p.manual_adjust);
+    if p.follow_flex_output {
+        img
+    } else {
+        display_target(img, corr, p.icc_data.as_deref(), p.target_color_space)
+    }
+}
+
+fn save_profile(
+    img: DynamicImage,
+    dst: &Path,
+    p: &ExportPipeline,
+    create_new: bool,
+) -> Result<(), String> {
+    if let Some(corr) = p.correction.as_ref().filter(|_| p.follow_flex_output) {
+        native::write_tiff(img, corr, dst, create_new)
+    } else {
+        img.save(dst).map_err(|e| e.to_string())
+    }
+}
+
 impl FffViewerApp {
+    /// Same TIFF path as a viewer export with the current embedded entry
+    /// selected and no manual overrides. Never overwrite an existing file.
+    pub(crate) fn export_embedded(src: &Path, dst: &Path) -> Result<(), String> {
+        let t = TiffFile::open(src).map_err(|e| e.to_string())?;
+        let h = EditHistory::parse_from_tiff(&t).ok_or("Missing FlexColor history")?;
+        let correction = h
+            .settings
+            .get(h.current_index)
+            .ok_or("Invalid FlexColor history index")?
+            .correction
+            .clone();
+        drop(t);
+        let pipeline = ExportPipeline {
+            correction: Some(correction),
+            icc_data: None,
+            target_color_space: Default::default(),
+            follow_flex_output: true,
+            manual_adjust: Default::default(),
+            film_lut: None,
+            curve_points: Vec::new(),
+        };
+        Self::export_impl(src, dst, &pipeline, true)
+    }
 
     // ── 导出 ─────────────────────────────────────────────────────────
 
@@ -80,8 +166,23 @@ impl FffViewerApp {
             };
 
             let dst = out_dir.join(&name);
-            log::info!("Batch export [{}/{}]: {} → {}", i + 1, total, src_path.display(), dst.display());
-            if let Err(e) = Self::export_fff_to_tiff(&src_path, &dst, &pipeline) {
+            log::info!(
+                "Batch export [{}/{}]: {} → {}",
+                i + 1,
+                total,
+                src_path.display(),
+                dst.display()
+            );
+            let result = if self.follow_flex_output
+                && self.use_embedded_correction
+                && self.manual_adjust == self.baseline_adjust
+                && self.curve_points == self.baseline_curve_points
+            {
+                Self::export_embedded(src_path, &dst)
+            } else {
+                Self::export_fff_to_tiff(src_path, &dst, &pipeline)
+            };
+            if let Err(e) = result {
                 log::error!("Batch export failed at [{}/{}]: {}", i + 1, total, e);
                 self.export_state.status = ExportStatus::Error(format!("{}: {}", src_path.display(), e));
                 return;
@@ -110,11 +211,18 @@ impl FffViewerApp {
             None
         };
 
+        let correction = self.effective_correction();
+        let manual_adjust = if correction.is_some() {
+            self.residual_display_adjust()
+        } else {
+            self.manual_adjust.clone()
+        };
         ExportPipeline {
-            correction: self.effective_correction(),
+            correction,
             icc_data,
             target_color_space: self.target_color_space,
-            manual_adjust: self.manual_adjust.clone(),
+            follow_flex_output: self.follow_flex_output,
+            manual_adjust,
             film_lut: self.extracted_film_lut.clone(),
             curve_points: self.curve_points.clone(),
         }
@@ -126,6 +234,15 @@ impl FffViewerApp {
         src: &Path,
         dst: &Path,
         pipeline: &ExportPipeline,
+    ) -> Result<(), String> {
+        Self::export_impl(src, dst, pipeline, false)
+    }
+
+    fn export_impl(
+        src: &Path,
+        dst: &Path,
+        pipeline: &ExportPipeline,
+        create_new: bool,
     ) -> Result<(), String> {
         // Guard: never overwrite the source file
         if let (Ok(src_canon), Ok(dst_canon)) = (src.canonicalize(), dst.canonicalize()) {
@@ -152,32 +269,11 @@ impl FffViewerApp {
         // 应用与预览相同的色彩处理管线（全分辨率）
 
         if let Some(ref correction) = pipeline.correction {
-            log::info!("export: applying flex pipeline (film_type={})", correction.film_type);
-            img = color::apply_flex_pipeline(
-                img,
-                correction,
-                pipeline.icc_data.as_deref(),
-                pipeline.target_color_space,
-                Default::default(),
+            log::info!(
+                "export: applying flex pipeline (film_type={})",
+                correction.film_type
             );
-            if correction.film_type == 2 {
-                img = color::desaturate_bw_bt601(&img);
-            }
-            let mut residual = pipeline.manual_adjust.clone();
-            residual.apply_levels = false;
-            residual.apply_film_curve = false;
-            residual.apply_curves = false;
-            residual.apply_contrast = false;
-            residual.apply_brightness = false;
-            residual.apply_saturation = false;
-            residual.apply_color_corr = false;
-            residual.apply_shadow_depth = residual.apply_shadow_depth && residual.lightness < 0.0;
-            residual.apply_usm = false;
-            img = color::apply_display_adjust(&img, &residual);
-            img = color::apply_usm(&img, &pipeline.manual_adjust);
-            if let Some(cal) = color::negative_c41_calibration(correction) {
-                img = color::apply_affine_calibration(&img, &cal);
-            }
+            img = render_profile(img, correction, pipeline);
         } else {
             // 无 active correction 时回退到旧路径
             img = color::apply_color_pipeline(
@@ -190,7 +286,7 @@ impl FffViewerApp {
             );
         }
 
-        img.save(dst).map_err(|e| {
+        save_profile(img, dst, pipeline, create_new).map_err(|e| {
             log::error!("export: failed to save {}: {}", dst.display(), e);
             e.to_string()
         })?;
@@ -731,31 +827,7 @@ impl FffViewerApp {
         let pipeline = self.build_export_pipeline();
 
         if let Some(ref correction) = pipeline.correction {
-            img = color::apply_flex_pipeline(
-                img,
-                correction,
-                pipeline.icc_data.as_deref(),
-                pipeline.target_color_space,
-                Default::default(),
-            );
-            if correction.film_type == 2 {
-                img = color::desaturate_bw_bt601(&img);
-            }
-            let mut residual = pipeline.manual_adjust.clone();
-            residual.apply_levels = false;
-            residual.apply_film_curve = false;
-            residual.apply_curves = false;
-            residual.apply_contrast = false;
-            residual.apply_brightness = false;
-            residual.apply_saturation = false;
-            residual.apply_color_corr = false;
-            residual.apply_shadow_depth = residual.apply_shadow_depth && residual.lightness < 0.0;
-            residual.apply_usm = false;
-            img = color::apply_display_adjust(&img, &residual);
-            img = color::apply_usm(&img, &pipeline.manual_adjust);
-            if let Some(cal) = color::negative_c41_calibration(correction) {
-                img = color::apply_affine_calibration(&img, &cal);
-            }
+            img = render_profile(img, correction, &pipeline);
         } else {
             img = color::apply_color_pipeline(
                 img,
@@ -787,10 +859,9 @@ impl FffViewerApp {
 
             let cropped = crop_rotated_region(&img, region, img_w, img_h);
 
-            match cropped.save(&out_path) {
+            let (cw, ch) = (cropped.width(), cropped.height());
+            match save_profile(cropped, &out_path, &pipeline, false) {
                 Ok(()) => {
-                    let cw = cropped.width();
-                    let ch = cropped.height();
                     log::info!("Split export: {} ({}x{})", out_path.display(), cw, ch);
                     exported += 1;
                 }
@@ -1059,4 +1130,48 @@ pub(super) fn bilinear_sample_rgb8(
         out[c] = v.round().clamp(0.0, 255.0) as u8;
     }
     image::Rgb(out)
+}
+
+/// Exercise file selection and the actual unedited GUI state, without a
+/// display or file picker. Keep private inputs and all output outside git.
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "requires FFF_VIEWER_FIXTURES and a new FFF_VIEWER_OUTPUT directory"]
+fn export_viewer_fixtures() {
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    let root = PathBuf::from(std::env::var_os("FFF_VIEWER_FIXTURES").expect("fixture directory"));
+    let out = PathBuf::from(std::env::var_os("FFF_VIEWER_OUTPUT").expect("new output directory"));
+    assert!(root.is_absolute() && root.is_dir() && out.is_absolute());
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let mut app = FffViewerApp::new(&cc, Some(root.join("fixture.fff")), Default::default());
+    assert!(!app.fff_files.is_empty());
+    std::fs::create_dir(&out).expect("output directory must be new");
+    for (i, src) in app.fff_files.clone().iter().enumerate() {
+        assert_eq!(
+            src.parent(),
+            Some(root.as_path()),
+            "use a flat fixture directory"
+        );
+        app.select_file(i, &ctx);
+        let until = Instant::now() + Duration::from_secs(90);
+        while app.detail.is_none() {
+            app.poll_background_results(&ctx);
+            assert!(app.error_msg.is_none(), "{:?}", app.error_msg);
+            assert!(Instant::now() < until, "timed out loading fixture {i}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let detail = app.detail.as_ref().unwrap();
+        assert_eq!(&detail.path, src);
+        assert!(detail.texture.is_some());
+        assert!(app.follow_flex_output && app.use_embedded_correction);
+        let history = detail.edit_history.as_ref().expect("embedded settings");
+        assert_eq!(app.embedded_correction_index, Some(history.current_index));
+        let pipeline = app.build_export_pipeline();
+        assert!(pipeline.correction.is_some());
+        let dst = out.join(src.file_name().unwrap()).with_extension("tif");
+        FffViewerApp::export_impl(src, &dst, &pipeline, true).expect("viewer TIFF export");
+    }
 }

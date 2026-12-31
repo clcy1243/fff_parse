@@ -1301,6 +1301,7 @@ dependencies = [
  "log",
  "rayon",
  "rfd",
+ "tiff",
  "toml 0.8.23",
  "winresource",
 ]

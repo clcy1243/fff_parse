@@ -11,7 +11,7 @@
 //! else:
 //!     exponent = 1.0 / (1.0 - (2.0 - G) * 0.8)    // G < 2 的平滑路径，常数 0.8
 //!
-//! LUT[i] = round( pow(i / 16383.0, exponent) * 16383.0 )
+//! LUT[i] = trunc(min(64 * i, pow(i / 16383.0, exponent) * 16383.0)) // G=1..3
 //! ```
 //!
 //! **G=2.0 是 identity**。G>2 亮化，G<2 暗化。G 下界 ~0.75（低于 = 1-(2-G)*0.8 奇点）。
@@ -42,7 +42,7 @@ pub struct GammaCurve {
     /// Gamma slider 值，来自 `ImageCorrection.gamma` @ offset 0x52c (f32)。
     /// 典型范围 1.0..3.0，默认 2.0（= identity）。
     pub gamma: f32,
-    /// 启用标志（典型 `ApplySliders`）
+    /// 显式开关。T83 的导出路径独立于 ApplySliders。
     pub enabled: bool,
 }
 
@@ -58,6 +58,14 @@ impl GammaCurve {
     /// 新建，带启用标志
     pub fn with_enabled(gamma: f32, enabled: bool) -> Self {
         Self { gamma, enabled }
+    }
+
+    pub(crate) fn uncapped(&self, v: u16) -> u16 {
+        if !self.enabled || self.gamma == 2. {
+            return v;
+        }
+        ((v as f64 / MAX_14BIT as f64).powf(self.exponent()) * MAX_14BIT as f64)
+            .clamp(0., MAX_14BIT as f64) as u16
     }
 
     /// 计算 pow 的指数（按 §13 分段）
@@ -85,13 +93,19 @@ impl Curve for GammaCurve {
     }
 
     fn compute_single(&self, v: u16) -> u16 {
-        if !self.enabled {
+        if !self.enabled || self.gamma == 2.0 {
             return v;
         }
         let exp = self.exponent();
         let v_f = v as f64 / MAX_14BIT as f64;
         let out = v_f.powf(exp) * MAX_14BIT as f64;
-        out.clamp(0.0, MAX_14BIT as f64).round() as u16
+        // T83 EG10 的前三个非零点受 64 倍上限约束。已验证到 Gamma 3。
+        let limit = if (2.0..=3.0).contains(&self.gamma) {
+            (f64::from(v) * 64.0).min(f64::from(MAX_14BIT))
+        } else {
+            f64::from(MAX_14BIT)
+        };
+        out.clamp(0.0, limit) as u16
     }
 }
 
@@ -190,6 +204,13 @@ mod tests {
     use super::*;
 
     // ===== GammaCurve 测试 =====
+
+    #[test]
+    fn gamma_three_limits_the_first_three_dark_codes() {
+        let g = GammaCurve::new(3.0);
+        let actual: [u16; 6] = std::array::from_fn(|i| g.compute_single(i as u16));
+        assert_eq!(actual, [0, 64, 128, 192, 255, 286]);
+    }
 
     #[test]
     fn gamma_2_is_identity() {

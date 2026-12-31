@@ -1500,6 +1500,12 @@ impl TiffFile {
             }
         }
 
+        self.decode_scanner_preview(max_dim)
+    }
+
+    /// Sample the same uncompressed RGB raster as full-resolution export.
+    /// A rendered JPEG may already contain the embedded film adjustments.
+    pub fn decode_scanner_preview(&self, max_dim: u32) -> Option<image::DynamicImage> {
         // Find the largest uncompressed RGB IFD
         let mut best: Option<(usize, u64)> = None;
         for (idx, ifd) in self.ifds.iter().enumerate() {

@@ -21,15 +21,8 @@
 //!         lut[k] = lerp(prev_y, y_t, (k - prev_x) / (x_t - prev_x))
 //! ```
 //!
-//! For neutral endpoints with DY=1, two points preserve all 14 bits.
-//! Three points use integer-weight rasterization, including the upper tail.
-//!
-//! ## MVP 简化
-//!
-//! - 2 点（identity 常见情形）→ 纯线性填充，跳过 spline
-//! - 多点 → B-spline 采样（见 `super::super::bspline`）+ 线性填充
-//!
-//! TODO: 多点 case 需与 FlexColor 输出对齐验证（knot vector / order / step 精度）
+//! T84 中性端点采用全阶 Bézier 基函数，按 14 位步长累加参数。
+//! 各控制点的贡献先分别截断，再累加。非中性端点保留早期近似路径。
 
 use super::super::bspline;
 use super::{Curve, MAX_14BIT};
@@ -146,21 +139,49 @@ impl Curve for PointCurve {
 }
 
 /// An ordinary three-point curve with neutral endpoints and unit DY.
-/// The T76 probe and three additional scans cover several red-channel pivots.
-/// Integer weights give exact truncation for each control point independently.
+/// FlexColor's three-point ramps distinguish accumulated steps from s/N.
+/// In particular, 5461 steps land just below 1/3. Truncating each term
+/// separately then changes some midpoints by one code (e.g. green 128,180).
 fn raster_quadratic(mid: CurvePoint, lut: &mut [u16; 16384]) {
-    const N: u64 = MAX_14BIT as u64;
-    const DEN: u64 = N * N;
+    const N: i32 = MAX_14BIT as i32;
+    const STEP: f64 = 1.0 / N as f64;
     let mut prev = (0, 0);
-    for s in 1..N {
-        let wi = 2 * s * (N - s);
-        let end = (s * s * (255 * 64) / DEN) as i32;
-        let coord = |v: u32| end + (wi * u64::from(v) / DEN) as i32;
+    let mut t = 0.0;
+    for _ in 1..N {
+        t += STEP;
+        let wi = 2.0 * t * (1.0 - t);
+        let end = (t * t * (255.0 * 64.0)) as i32;
+        let coord = |v: u32| end + (wi * f64::from(v)) as i32;
         let next = (coord(mid.x_14bit()), coord(mid.y_14bit()));
         fill_span(lut, prev, next);
         prev = next;
     }
-    fill_span(lut, prev, (N as i32, N as i32));
+    fill_span(lut, prev, (N, N));
+}
+
+fn raster_bezier(points: &[CurvePoint], lut: &mut [u16; 16384]) {
+    const N: i32 = MAX_14BIT as i32;
+    let mut prev = (0, 0);
+    let mut t = 0.0;
+    for _ in 1..N {
+        t += 1.0 / N as f64;
+        let mut w = [0.0; 10];
+        w[0] = 1.0;
+        for k in 1..points.len() {
+            for j in (1..=k).rev() {
+                w[j] = t * w[j - 1] + (1. - t) * w[j];
+            }
+            w[0] *= 1. - t;
+        }
+        let mut next = (0, 0);
+        for (pt, weight) in points.iter().zip(w) {
+            next.0 += (weight * f64::from(pt.x_14bit())) as i32;
+            next.1 += (weight * f64::from(pt.y_14bit())) as i32;
+        }
+        fill_span(lut, prev, next);
+        prev = next;
+    }
+    fill_span(lut, prev, (N, N));
 }
 
 fn fill_span(lut: &mut [u16; 16384], (x0, y0): (i32, i32), (x1, y1): (i32, i32)) {
@@ -191,8 +212,7 @@ fn build_lut(points: &[CurvePoint], lut: &mut [u16; 16384]) {
         return;
     }
 
-    if points.first() == Some(&CurvePoint::new(0, 0, 1))
-        && points.last() == Some(&CurvePoint::new(255, 255, 1))
+    if (points[0].x, points[0].y) == (0, 0) && points.last().map(|p| (p.x, p.y)) == Some((255, 255))
     {
         if points.len() == 2 {
             for (i, y) in lut.iter_mut().enumerate() {
@@ -201,10 +221,14 @@ fn build_lut(points: &[CurvePoint], lut: &mut [u16; 16384]) {
             return;
         }
         if let [_, mid, _] = points {
-            if mid.dy == 1 && (1..255).contains(&mid.x) {
+            if (1..255).contains(&mid.x) {
                 raster_quadratic(*mid, lut);
                 return;
             }
+        }
+        if (4..=10).contains(&points.len()) {
+            raster_bezier(points, lut);
+            return;
         }
     }
 
@@ -423,6 +447,14 @@ mod tests {
         let p = CurvePoint::new(100, 200, 1);
         assert_eq!(p.x_14bit(), 6400);
         assert_eq!(p.y_14bit(), 12800);
+    }
+
+    #[test]
+    fn quadratic_accumulates_steps_before_truncating_each_term() {
+        for (x, y, input, output) in [(128, 180, 5453, 6932), (144, 92, 5908, 4429)] {
+            let pc = PointCurve::from_xml_points(&[(0, 0, 1), (x, y, 1), (255, 255, 1)]);
+            assert_eq!(pc.compute_single(input), output);
+        }
     }
 
     #[test]

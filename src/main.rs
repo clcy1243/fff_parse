@@ -117,6 +117,21 @@ fn load_app_icon() -> Option<egui::IconData> {
 
 /// 应用程序主函数，初始化日志、加载配置、设置窗口并启动 eframe 图形界面。
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--flex-export")) {
+        let paths: Vec<_> = std::env::args_os()
+            .skip(2)
+            .map(std::path::PathBuf::from)
+            .collect();
+        if paths.len() != 2 {
+            eprintln!("Usage: fff_viewer --flex-export input.fff new.tif");
+            std::process::exit(2);
+        }
+        if let Err(e) = viewer::FffViewerApp::export_embedded(&paths[0], &paths[1]) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     setup_logging();
 
     let initial_file = std::env::args().nth(1).map(std::path::PathBuf::from);

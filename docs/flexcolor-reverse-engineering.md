@@ -4,6 +4,8 @@
 
 ## 📌 阅读索引（最新成果优先）
 
+[**T83 导出动态追踪与 341 组对照**](flexcolor-adjustment-matrix.md)记录了 Gamma 与滑块开关、六色校正的取整、七条曲线、黑白阈值和 CMYK 输出的实测结果。涉及同一版本及入口时，优先参考这批运行记录。
+
 **复刻参考权威**：
 - **§16.5** — 完整 pipeline 数据流（14-bit 域，per-channel）
 - **§18.7** (勘误版) — CGammaNegCurve 完整公式 `pow(1-v², 1/γ) × 16383`
@@ -3165,26 +3167,13 @@ for (i = 0; i < W*3; i += 3) {
 // 6) FUN_705146a0 — USM 锐化
 ```
 
-### 37.2 LUT 构建：FUN_705142a0（orchestrator）
+### 37.2 锐化参数与增益表（T80 回放勘误）
 
-关键：**LUT 不通过 CAggregateCurve 的 8-child 链构建**！`FUN_705142a0` 直接从 CImageCorrection 参数用 `FUN_70512fb0`（quadratic shoulder curve builder）生成 3 条 14-bit LUT。
+原静态分析将 `FUN_70512fb0` 生成的表认作三张 RGB 活动表。全尺寸导出回放中，`FUN_705142a0` 调用它为锐化对象的 `+0x0c` 生成 16,384 项有符号 32 位增益。暗部限制为 10、强度为 100 时，首项为 −100，第 640 项为 0。锐化步骤用原亮度查这张表，用亮度差绝对值索引 `+0xbc` 的字节表。噪声阈值为 0 时，这张字节表全为 255。
 
-```c
-FUN_705142a0(tmp, src_CImageCorrection, ...)
-  ├─ 读取 src+0x11fe (USMRadius), src+0x11fa (USMDarkLimit), src+0x1220 (ApplyCNFilter) 等
-  ├─ FUN_70512fb0(1, ...) // 构建 14-bit shoulder LUT → tmp+0xc (0x10000 字节 = 4×16384 int)
-  ├─ FUN_70512f10(tmp)    // 构建 14→8-bit knee LUT → tmp+0xbc
-  └─ FUN_70513890()       // black/white-point 校准采样
-```
+### 37.3 全尺寸导出的实测顺序
 
-### 37.3 Pipeline 拓扑重新认识（关键！）
-
-**§16.5 的 8-child inner_agg 拓扑可能是 GUI 预览/实时曲线编辑路径**，**不是**主输出的像素处理。主输出通过 `FUN_705142a0` 直接基于同一组参数重构等价 LUT，走 quadratic shoulder 方案而非 B-spline + curve chain。
-
-这一点需要在 Rust 复刻时注意：
-- 若目标是**复刻 FlexColor 输出 TIFF**（bit-accurate）→ 应实现 `FUN_70512fb0` 的 quadratic shoulder 方案
-- 若目标是**GUI 互动曲线**（用户拖动 CPointCurve 实时反馈）→ 实现 §16.5 的 B-spline + aggregate 方案
-- MVP 先做前者（精确复刻），后做后者（用户体验）
+正片七条曲线同时启用的样例中，§16.5 的八项内层组合参与主图导出。回放可在第 1、4、5 项（从 0 计数）读到总曲线、主色和对应补色的表。三张 RGB 活动表分别是 16,384 项的 16 位表，经 `FUN_702f4270` 的行处理路径使用。对照组关闭曲线调整、打开锐化，三张活动表均为恒等映射，行数据在后续的 `FUN_705146a0` 中发生变化。见[顺序与锐化实验](flexcolor-export-validation.md#t80-七条曲线的顺序)。
 
 ### 37.4 Run 循环：FUN_702d9e60（全分辨率）vs FUN_702d3cf0（预览）
 
@@ -3206,14 +3195,14 @@ FUN_705142a0(tmp, src_CImageCorrection, ...)
 | 地址 | 作用 |
 |------|------|
 | **0x702f4270** | ★ 主 pixel apply 循环（含 LUT lookup + sat + USM 调用）|
-| **0x705142a0** | ★ LUT 构建 orchestrator |
-| **0x70512fb0** | ★ 14-bit quadratic shoulder LUT builder |
-| 0x70512f10 | 14→8-bit knee LUT builder |
+| **0x705142a0** | 锐化参数初始化 |
+| **0x70512fb0** | 锐化的带符号增益表 |
+| 0x70512f10 | 锐化的亮度差权重表 |
 | 0x70513890 | 黑白点校准采样 |
 | **0x702d9e60** | ★ CImageConverter::Run 全分辨率 tile pump |
 | 0x702d4b50 | post_LUT color correction（未解码，可能 ColorCorrection matrix）|
 | 0x702d4720 | per-row saturation/Lightness curve |
-| 0x705146a0 | USM 锐化（本项目已有等价实现）|
+| 0x705146a0 | 行缓存与锐化输出（限定参数见 T80）|
 
 ---
 
@@ -4055,7 +4044,7 @@ src/color/
 **研究方法**：
 1. Ghidra 查 `film_type` 字段读者（非 CGammaNeg build）
 2. 搜字符串 `"film_type"`, `"BW"`, `"Grayscale"`, `"LumaConversion"`
-3. 看 `FUN_70512fb0`（§37 shoulder LUT builder）是否按 film_type 分支
+3. T80 回放已确认 `FUN_70512fb0` 生成锐化增益。负片处理另见 [T79](flexcolor-export-validation.md)
 4. 对比 FlexColor 的 Hasselblad Gray profile apply 时机
 
 **输出**：BW negative 从 raw → positive 的精确算法。

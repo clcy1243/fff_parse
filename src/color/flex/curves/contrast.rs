@@ -86,6 +86,8 @@ impl Curve for ContrastCurve {
         let range = super::RANGE_14BIT; // 16384
         let max_val = MAX_14BIT as f64; // 16383
 
+        // Combine both slider deltas before adding the input. The order
+        // determines which side of integer boundaries gets truncated.
         let out = if v_f < pivot {
             // 暗部
             let b_shape = if self.brightness <= 0 {
@@ -93,7 +95,7 @@ impl Curve for ContrastCurve {
             } else {
                 v_f / pivot
             };
-            v_f + b * b_shape + c * v_f * (v_f - pivot) / range
+            v_f + (b * b_shape + (v_f - pivot) * c * v_f / range)
         } else {
             // 亮部
             let b_shape = if self.brightness <= 0 {
@@ -101,11 +103,11 @@ impl Curve for ContrastCurve {
             } else {
                 1.0
             };
-            v_f + b * b_shape + c * (v_f - pivot) * (range - v_f) / range
+            v_f + (b * b_shape + (v_f - pivot) * c * (range - v_f) / range)
         };
 
         // clamp to 14-bit
-        out.clamp(0.0, max_val).round() as u16
+        out.clamp(0.0, max_val) as u16
     }
 }
 
@@ -126,6 +128,13 @@ mod tests {
             expected,
             diff
         );
+    }
+
+    #[test]
+    fn truncates_fractional_brightness() {
+        let curve = ContrastCurve::new(0, 20);
+        assert_eq!(curve.compute_single(8192), 11468);
+        assert_eq!(curve.compute_single(12288), 15564);
     }
 
     #[test]

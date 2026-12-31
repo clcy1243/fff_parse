@@ -217,6 +217,7 @@ mod tests {
             gradations: vec![vec![(0, 0, 1), (255, 255, 1)]; 7],
             input_profile_name: None,
             rgb_profile_name: None,
+            gray_profile_name: None, cmyk_profile_name: None, end_points: vec![1,1], geometry:Default::default(),
             dot_color: vec![0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255],
             raw_params: vec![],
         }

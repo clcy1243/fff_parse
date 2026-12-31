@@ -15,3 +15,8 @@ pub use curves::{Curve, CompositionMode};
 pub use pipeline::Pipeline;
 pub use lightness::LightnessCurve;
 pub use color_correction::{ColorCorrParams, ColorCorrection};
+
+mod dust;
+mod icm;
+pub mod native;
+mod sharpen;

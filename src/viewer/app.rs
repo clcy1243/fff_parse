@@ -92,6 +92,7 @@ impl FffViewerApp {
             preset_category_filter: String::new(),
             color_status: None,
             target_color_space: TargetColorSpace::default(),
+            follow_flex_output: cfg!(windows),
             active_icc_data: None,
             baseline_adjust: color::ManualAdjust::default(),
             baseline_levels_processed: HistogramLevels::default(),
@@ -228,6 +229,7 @@ impl FffViewerApp {
 
         // 切换到新文件时才重置色彩状态
         self.use_embedded_correction = false;
+        self.follow_flex_output = cfg!(windows);
         self.embedded_correction_index = None;
         self.use_embedded_icc = false;
         self.color_status = None;

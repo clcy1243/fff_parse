@@ -406,6 +406,7 @@ pub(super) struct ExportPipeline {
     pub(super) icc_data: Option<Vec<u8>>,
     /// 目标色彩空间
     pub(super) target_color_space: TargetColorSpace,
+    pub(super) follow_flex_output: bool,
     /// 手动调整参数
     pub(super) manual_adjust: color::ManualAdjust,
     /// 从缩略图提取的胶片曲线 LUT
@@ -530,6 +531,7 @@ pub struct FffViewerApp {
     pub(super) preset_category_filter: String,
     pub(super) color_status: Option<String>,
     pub(super) target_color_space: TargetColorSpace,
+    pub(super) follow_flex_output: bool,
     /// 当前使用的 ICC 配置文件数据（缓存，供 rebuild_texture_from_base 使用）
     pub(super) active_icc_data: Option<Vec<u8>>,
     /// 应用色彩方案后的调整基线（重置按钮恢复到此状态）

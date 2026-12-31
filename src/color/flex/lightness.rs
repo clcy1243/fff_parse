@@ -10,7 +10,7 @@
 //! 4 点曲线 = [(0,0), (2, Y1), (50, 50), (255, 255)]
 //!
 //! per-pixel:
-//!   luma = (R + G + B) / 3      # 或某通道，待验证
+//!   luma = 333 * (R + G + B) / 1000
 //!   delta = lut_14bit[luma] - luma
 //!   out_R = clamp14(R + delta)
 //!   out_G = clamp14(G + delta)
@@ -19,7 +19,7 @@
 //!
 //! Gate: `apply_sliders && lightness > 0`
 //!
-//! 只影响**极暗像素**（14-bit 0..128），中间/高光近 identity（Shadow Depth 效果）。
+//! 在 14 位域内计算并截断，三个通道加相同的差值。
 
 use super::curves::{Curve, MAX_14BIT};
 
@@ -56,12 +56,11 @@ impl LightnessCurve {
         if !self.should_apply() {
             return;
         }
-        // T53: FlexColor FUN_702d4720 反编译确认 luma = (R+G+B)/3 算术均值，
-        // 不是 BT.601。权重常量 0.333f (×3) 在 0x70733f80。
+        // T84 全灰阶扫描及非中性像素确认该系数。
         let r = chunk[0] as u32;
         let g = chunk[1] as u32;
         let b = chunk[2] as u32;
-        let luma = ((r + g + b) / 3).min(MAX_14BIT as u32) as usize;
+        let luma = ((r + g + b) * 333 / 1000).min(MAX_14BIT as u32) as usize;
 
         let curve_val = self.lut[luma] as i32;
         let delta = curve_val - luma as i32;

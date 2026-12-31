@@ -7,6 +7,17 @@ use std::fmt;
 
 use super::parser;
 
+/// Geometry lives alongside the correction in each history entry.
+/// Preserve the native scanner dimensions when the crop is empty.
+#[derive(Debug, Clone, Default)]
+pub struct ScanGeometry {
+    pub crop_cm: [f64; 4],
+    pub resolution: f64,
+    pub zoom: f64,
+    pub mirror: bool,
+    pub rotation: i64,
+}
+
 /// 单条图像设置（编辑历史条目）
 #[derive(Debug, Clone)]
 pub struct ImageSetting {
@@ -151,6 +162,10 @@ pub struct ImageCorrection {
     pub input_profile_name: Option<String>,
     /// 输出 RGB 配置文件名称（如 "sRGB Color Space Profile.icm"）
     pub rgb_profile_name: Option<String>,
+    pub cmyk_profile_name: Option<String>,
+    pub gray_profile_name: Option<String>,
+    pub end_points: Vec<i64>,
+    pub geometry: ScanGeometry,
     /// 输出色阶端点 DotColor [14 值]：[0-6]=shadow, [7-13]=highlight
     /// 每组前三个通道有效：[0]=R, [1]=G, [2]=B，其余无效
     pub dot_color: Vec<i64>,

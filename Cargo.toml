@@ -12,6 +12,7 @@ name = "parse_test"
 path = "src/parse_test.rs"
 
 [dependencies]
+tiff_writer = { package = "tiff", version = "0.11.3", default-features = false }
 eframe = "0.31"
 egui = "0.31"
 egui_extras = { version = "0.31", features = ["image"] }
