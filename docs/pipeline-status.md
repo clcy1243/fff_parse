@@ -1,5 +1,8 @@
 # 色彩管线还原方案与进度
 
+> 这是 2026 年春季的历史记录。当时的容差分级和原因推断不代表当前版本。见[后续实测与修正](compatibility-history.md)及[原生像素对照](flexcolor-viewer-validation.md)。
+
+
 > 最后更新：2026-04-30  
 > 当前工具版本：tif_compare v3
 
@@ -465,4 +468,3 @@ TOTAL: **7 STRICT / 4 PASS / 4 WARN / 130 FAIL** (145 tests / 29 cases)
 - ❌ 全局 default Rel+BPC（8 WARN→FAIL 回归）
 - ❌ CMYK Saturation intent（不支持，回到 Perceptual 质量）
 - ❌ 跳过 USM（4 STRICT→PASS/WARN）
-

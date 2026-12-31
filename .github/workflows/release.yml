@@ -1,0 +1,102 @@
+name: FFF Viewer release
+on:
+  push:
+    tags: ['v0.10.0']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify version and run tests
+        shell: bash
+        run: |
+          set -eu
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | tr -d '\r' | head -1)"
+          test "v$version" = "$GITHUB_REF_NAME"
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          cargo test --release --locked --lib --bin fff_viewer
+      - name: Build and verify the installed Windows files
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") -and
+              !(Test-Path "$env:ProgramFiles\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup unavailable' }
+          }
+          ./scripts/build-windows.ps1
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $setup = (Resolve-Path "dist/FFF Viewer-$version-setup.exe").Path
+          $out = Join-Path $env:RUNNER_TEMP "viewer-check"
+          $proc = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOICONS /DIR=`"$out`"" -WindowStyle Hidden -PassThru -Wait
+          if ($proc.ExitCode -ne 0) { throw "Installer exit $($proc.ExitCode)" }
+          if ((Get-FileHash "$out/fff_viewer.exe").Hash -ne (Get-FileHash target/release/fff_viewer.exe).Hash) { throw "Executable mismatch" }
+          foreach ($file in (git ls-files profiles settings)) {
+            if ((Get-FileHash -LiteralPath "$out/$file").Hash -ne (Get-FileHash -LiteralPath $file).Hash) { throw "Resource mismatch $file" }
+          }
+          if (!(Test-Path "$out/licenses/OFL.txt")) { throw 'Font license missing' }
+          New-Item -ItemType Directory -Path packages | Out-Null
+          Copy-Item -LiteralPath $setup -Destination "packages/FFF.Viewer-$version-setup.exe"
+      - name: Build and verify the Apple Silicon disk image
+        if: runner.os == 'macOS'
+        run: |
+          set -eu
+          test "$(uname -m)" = arm64
+          bash scripts/build-macos.sh
+          version="${GITHUB_REF_NAME#v}"
+          image="dist/FFF Viewer-$version.dmg"
+          hdiutil verify "$image"
+          mount="$RUNNER_TEMP/fff-mount"
+          mkdir -p "$mount" packages
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$image"
+          trap 'hdiutil detach "$mount"' EXIT
+          app="$mount/FFF Viewer.app/Contents"
+          test -x "$app/MacOS/fff_viewer"
+          test -f "$app/Resources/OFL.txt"
+          diff -qr profiles "$app/Resources/profiles"
+          diff -qr settings "$app/Resources/settings"
+          cp "$image" "packages/FFF.Viewer-$version.dmg"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.os }}
+          path: packages/
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Publish verified packages and checksums
+        working-directory: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          base="FFF.Viewer-${GITHUB_REF_NAME#v}"
+          sha256sum "$base-setup.exe" "$base.dmg" > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "FFF Viewer $GITHUB_REF_NAME · FFF Studio" --prerelease \
+            --notes-file "../docs/releases/$GITHUB_REF_NAME.md" \
+            "$base-setup.exe" "$base.dmg" SHA256SUMS.txt

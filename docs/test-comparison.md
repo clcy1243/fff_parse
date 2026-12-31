@@ -1,5 +1,8 @@
 # 测试与对比工具架构 (tif_compare v3)
 
+> 这是 2026 年春季的历史记录。当时的容差分级和原因推断不代表当前版本。见[后续实测与修正](compatibility-history.md)及[原生像素对照](flexcolor-viewer-validation.md)。
+
+
 > 最后更新：2026-04-18
 
 本文档详细描述 `examples/tif_compare.rs` 的设计、使用方法和扩展点。该工具是色彩管线精度回归的核心基础设施。

@@ -12,7 +12,7 @@ $version = $m.Matches.Groups[1].Value
 Write-Host "Building FFF Viewer v$version ..."
 
 # 1. 编译 release 二进制（MSVC 工具链）
-cargo build --release --bin fff_viewer
+cargo build --release --locked --bin fff_viewer
 if ($LASTEXITCODE -ne 0) { throw "cargo build 失败" }
 
 # 2. 定位 ISCC.exe（Inno Setup 6）

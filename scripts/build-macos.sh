@@ -23,7 +23,7 @@ echo "VERSION=$VERSION"
 echo "Building $APP_NAME v$VERSION ..."
 
 # 1. 编译 release 二进制
-cargo build --release --bin "$BIN_NAME"
+cargo build --release --locked --bin "$BIN_NAME"
 
 # 2. 组装 .app bundle 目录结构
 rm -rf "$APP_DIR"
@@ -32,6 +32,7 @@ cp "target/release/$BIN_NAME" "$MACOS_DIR/$BIN_NAME"
 cp "icons/AppIcon.icns" "$RES_DIR/AppIcon.icns"
 # 运行期资源：app 通过 find_resource_dir 在 Contents/Resources/ 下查找 profiles/ 与 settings/
 # （见 src/viewer/helpers.rs）——必须随包，否则装出来的 app 找不到 ICC 配置与预设
+cp "assets/fonts/OFL.txt" "$RES_DIR/OFL.txt"
 cp -R "profiles" "$RES_DIR/profiles"
 cp -R "settings" "$RES_DIR/settings"
 
@@ -63,6 +64,10 @@ echo "App bundle: $APP_DIR"
 # 5. 打包可分发 .dmg（UDZO 压缩）
 DMG="$DIST/$APP_NAME-$VERSION.dmg"
 rm -f "$DMG"
-hdiutil create -volname "$APP_NAME" -srcfolder "$APP_DIR" -ov -format UDZO "$DMG"
+# 显式保留 .app 这一层，挂载后可以直接拖入应用程序目录。
+stage="$(mktemp -d "$DIST/dmg.XXXXXX")"
+trap 'rm -rf "$stage"' EXIT
+ditto "$APP_DIR" "$stage/$APP_NAME.app"
+hdiutil create -volname "$APP_NAME" -srcfolder "$stage" -ov -format UDZO "$DMG"
 
 echo "DMG: $DMG"

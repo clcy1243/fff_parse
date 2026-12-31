@@ -12,6 +12,7 @@
 AppId={{B7E4B0A2-5C3D-4F1A-9E2B-7A6C8D9E0F11}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
+VersionInfoVersion={#MyAppVersion}.0
 AppPublisher={#MyAppPublisher}
 DefaultDirName={autopf}\FFF Viewer
 DefaultGroupName=FFF Viewer
@@ -36,6 +37,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务:"; Flags: unchecked
 
 [Files]
+Source: "..\..\assets\fonts\OFL.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "..\..\target\release\fff_viewer.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\profiles\*"; DestDir: "{app}\profiles"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\..\settings\*"; DestDir: "{app}\settings"; Flags: ignoreversion recursesubdirs createallsubdirs
