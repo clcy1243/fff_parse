@@ -93,39 +93,57 @@ fn grid(p: &Painter, r: Rect) {
 }
 
 fn distribution(p: &Painter, r: Rect, h: &Bins, ch: usize, scale: HistogramScale, under: bool) {
+    use emath::GuiRounding;
+
+    let ppp = p.pixels_per_point();
+    let r = r.round_to_pixels(ppp);
+    let columns = ((r.width() * ppp).round() as usize).min(256);
+    if columns == 0 || r.height() <= 0. {
+        return;
+    }
+    let p = p.with_clip_rect(p.clip_rect().intersect(r));
     let peak = h[if ch == 0 { 3 } else { ch - 1 }]
         .iter()
         .copied()
         .max()
         .unwrap_or(0) as f32;
-    let width = r.width() / 256.;
-    let p = p.with_clip_rect(p.clip_rect().intersect(r));
+    // Neighbouring bins share an exact pixel boundary. Independent strokes
+    // would snap their centres instead and double the additive colour at seams.
+    let boundary =
+        |i: usize| (r.left() + r.width() * i as f32 / columns as f32).round_to_pixels(ppp);
+    let bin = |i: usize| (i * 256 + columns / 2) / columns;
     for (i, bins) in h[..3].iter().enumerate() {
         if ch != 0 && ch != i + 1 {
             continue;
         }
         let color = COLORS[i + 1];
-        let mut edge = Vec::with_capacity(256);
-        for (x, &n) in bins.iter().enumerate() {
-            let pos = pos2(
-                r.left() + (x as f32 + 0.5) * width,
-                r.bottom() - r.height() * scale.map(n as f32, peak),
-            );
-            if n != 0 {
-                let intensity = if under { 0.10 } else { 0.47 };
-                let c = color.gamma_multiply(intensity);
-                p.vline(
-                    pos.x,
-                    pos.y..=r.bottom(),
-                    (
-                        width.max(1.),
-                        Color32::from_rgb_additive(c.r(), c.g(), c.b()),
-                    ),
+        let c = color.gamma_multiply(if under { 0.10 } else { 0.47 });
+        let fill = Color32::from_rgb_additive(c.r(), c.g(), c.b());
+        let mut mesh = Mesh::default();
+        mesh.reserve_vertices(4 * columns);
+        mesh.reserve_triangles(2 * columns);
+        let mut edge = Vec::new();
+        let mut left = r.left();
+        for x in 0..columns {
+            let right = boundary(x + 1);
+            // Below 256 physical pixels, keep the tallest sample in each column.
+            let count = bins[bin(x)..bin(x + 1)].iter().copied().max().unwrap_or(0);
+            let y = r.bottom() - r.height() * scale.map(count as f32, peak);
+            if count != 0 {
+                mesh.add_colored_rect(
+                    Rect::from_min_max(pos2(left, y), pos2(right, r.bottom())),
+                    fill,
                 );
             }
-            edge.push(pos);
+            if !under {
+                edge.push(pos2((left + right) * 0.5, y));
+            }
+            left = right;
         }
-        if !under {
+        if !mesh.is_empty() {
+            p.add(Shape::mesh(mesh));
+        }
+        if edge.len() >= 2 {
             p.add(Shape::line(edge, (1., color.gamma_multiply(0.9))));
         }
     }
@@ -309,17 +327,16 @@ fn handles(
             g.dragging = None;
         }
     }
-    for i in 0..256 {
-        let t = i as f32 / 256.;
-        p.rect_filled(
-            Rect::from_min_size(
-                pos2(r.left() + t * r.width(), r.bottom() + 3.),
-                vec2(r.width() / 256. + 0.5, 7.),
-            ),
-            0,
-            Color32::from_gray(i as u8),
-        );
+    // A single continuous ramp keeps the strip aligned with the plot edges.
+    let mut ramp = Mesh::default();
+    for (x, color) in [(r.left(), Color32::BLACK), (r.right(), Color32::WHITE)] {
+        ramp.colored_vertex(pos2(x, r.bottom() + 3.), color);
+        ramp.colored_vertex(pos2(x, r.bottom() + 10.), color);
     }
+    ramp.add_triangle(0, 2, 1);
+    ramp.add_triangle(1, 2, 3);
+    p.add(Shape::mesh(ramp));
+
     if !g.result {
         for (i, v) in positions.iter().enumerate() {
             if i > 2 {
@@ -1010,6 +1027,86 @@ fn move_node(pts: &mut [Point], i: usize, x: i64, y: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn plot(
+        bins: &Bins,
+        width: f32,
+        dpi: f32,
+        channel: usize,
+        scale: HistogramScale,
+        under: bool,
+    ) -> Vec<Shape> {
+        let ctx = Context::default();
+        let mut input = RawInput::default();
+        input
+            .viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(dpi);
+        let frame = ctx.run(input, |ctx| {
+            let p = ctx.layer_painter(LayerId::background());
+            let r = Rect::from_min_size(pos2(10.25, 8.0), vec2(width, 96.));
+            distribution(&p, r, bins, channel, scale, under);
+        });
+        assert_eq!(frame.pixels_per_point, dpi);
+        frame.shapes.into_iter().map(|s| s.shape).collect()
+    }
+
+    #[test]
+    fn flat_histograms_cover_every_pixel_once_per_channel() {
+        // Include the reported ~476 px plot and a view narrower than 256 bins.
+        for (width, dpi) in [
+            (210., 1.),
+            (317., 1.25),
+            (317., 1.5),
+            (395., 1.75),
+            (282., 2.),
+        ] {
+            let x0 = (10.25_f32 * dpi).round();
+            let x1 = ((10.25_f32 + width) * dpi).round();
+            for under in [false, true] {
+                let shapes = plot(&[[5; 256]; 4], width, dpi, 0, HistogramScale::Sqrt, under);
+                let mut channels = 0;
+                for shape in &shapes {
+                    let Shape::Mesh(mesh) = shape else { continue };
+                    channels += 1;
+                    let mut next = x0;
+                    for quad in mesh.vertices.chunks_exact(4) {
+                        let left = quad[0].pos.x * dpi;
+                        let right = quad[1].pos.x * dpi;
+                        assert!((left - next).abs() < 0.001, "gap or overlap at {left}");
+                        assert!((right - right.round()).abs() < 0.001 && right > left);
+                        next = right;
+                    }
+                    assert!((next - x1).abs() < 0.001);
+                }
+                assert_eq!(channels, 3);
+                assert_eq!(shapes.len(), if under { 3 } else { 6 });
+            }
+        }
+    }
+
+    #[test]
+    fn isolated_peaks_survive_even_when_bins_share_a_pixel() {
+        let mut bins = [[0; 256]; 4];
+        for i in [0, 16, 81, 142, 255] {
+            bins[1][i] = 100;
+        }
+        for &scale in HistogramScale::ALL {
+            for width in [210., 475.5] {
+                let shapes = plot(&bins, width, 1., 2, scale, true);
+                let [Shape::Mesh(mesh)] = &shapes[..] else {
+                    panic!("expected only the selected channel");
+                };
+                assert_eq!(mesh.vertices.len(), 5 * 4);
+                for quad in mesh.vertices.chunks_exact(4) {
+                    assert_eq!(quad[0].pos.y, 8.);
+                    assert_eq!(quad[2].pos.y, 104.);
+                }
+                assert!(plot(&bins, width, 1., 1, scale, true).is_empty());
+            }
+        }
+    }
+
     #[test]
     fn tab_wraps_points_and_all_five_handles() {
         let mut g = Graph::default();
